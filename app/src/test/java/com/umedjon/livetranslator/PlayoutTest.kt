@@ -75,8 +75,16 @@ class PlayoutTest {
         assertEquals(850,jitter.targetMs)
         repeat(60) { jitter.packet(60250L+it*250) }
         assertEquals(750,jitter.targetMs)
-        repeat(240) { jitter.packet(75250L+it*250) }
+        repeat(180) { jitter.packet(75250L+it*250) }
         assertEquals(450,jitter.targetMs)
+        repeat(60) { jitter.packet(120250L+it*250) }
+        assertEquals(350,jitter.targetMs)
+        repeat(120) { jitter.packet(135250L+it*250) }
+        assertEquals(300,jitter.targetMs)
+        jitter.packet(165400L)
+        assertEquals(450,jitter.targetMs)
+        jitter.packet(165800L)
+        assertEquals(650,jitter.targetMs)
     }
 
     @Test fun burstFitsTwoHundredWholePackets() {
