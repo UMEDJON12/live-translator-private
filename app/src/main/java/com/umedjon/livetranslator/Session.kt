@@ -12,7 +12,7 @@ enum class State { STOPPED, PAUSED, WAITING, CONNECTING, LIVE, RETRY, QUOTA, BLO
 fun Context.describe(s: State): String = when (s) {
     State.STOPPED -> tr("Остановлено","Stopped")
     State.PAUSED -> tr("На паузе. Звук не отправляется","Paused. No audio is sent")
-    State.WAITING -> tr("Перевод включён. Жду звук видео","Ready. Waiting for media audio")
+    State.WAITING -> tr("Перевод включён. Жду медиазвук","Ready. Waiting for media audio")
     State.CONNECTING -> tr("Подключение к Gemini","Connecting to Gemini")
     State.LIVE -> tr("Перевод активен","Translation active")
     State.RETRY -> tr("Связь прервалась. Переподключение","Connection lost. Reconnecting")
@@ -49,20 +49,52 @@ class Session(private val c: Context, private val secret: String, private val st
     private var closed = false
     private var failures = 0
     private var retryAt = 0L
-    private var previous = State.WAITING
+    private var previous = State.STOPPED
+    private var active = false
     private val speaker = Speaker(c) { fatal(State.AUDIO) }
     private fun show(s: State) {
         if (previous != s && !closed) { previous = s; status(s) }
     }
 
+    @Synchronized fun start() {
+        if (!closed && current == null && SystemClock.elapsedRealtime() >= retryAt) connect()
+    }
+
+    @Synchronized fun reset() {
+        if (closed) return
+        val old = current
+        val retiring = draining
+        current = null
+        draining = null
+        ready = false
+        active = false
+        pending.clear()
+        deferred.clear()
+        if (previous != State.QUOTA) main.removeCallbacksAndMessages(null)
+        speaker.reset()
+        old?.cancel()
+        retiring?.cancel()
+        // Honour quota backoff even when input restarts repeatedly.
+        if (previous != State.QUOTA) {
+            retryAt = 0
+            failures = 0
+        }
+        start()
+    }
+
     @Synchronized fun blocked(value: Boolean) {
         if (value && previous in listOf(State.LIVE,State.WAITING)) show(State.BLOCKED)
-        if (!value && previous == State.BLOCKED) show(if (ready) State.LIVE else State.WAITING)
+        if (!value && previous == State.BLOCKED) show(if (ready && active) State.LIVE else State.WAITING)
     }
 
     @Synchronized fun push(frame: ByteArray?) {
-        if (closed || SystemClock.elapsedRealtime() < retryAt) return
-        if (current == null && frame == null) return
+        if (closed) return
+        if (current == null && frame == null && pending.isEmpty()) return
+        if (previous == State.QUOTA && SystemClock.elapsedRealtime() < retryAt) return
+        if (frame != null && !active) {
+            active = true
+            if (ready) show(State.LIVE)
+        }
         val text = frame?.let(GoogleLive::frame) ?: GoogleLive.end
         if (ready) {
             val ws = current ?: return
@@ -71,7 +103,7 @@ class Session(private val c: Context, private val secret: String, private val st
         }
         if (pending.size >= 45) pending.removeFirst()
         pending.addLast(text)
-        if (current == null) connect()
+        if (current == null) start()
     }
 
     private fun connect() {
@@ -82,9 +114,14 @@ class Session(private val c: Context, private val secret: String, private val st
     }
 
     private fun finishDrain() {
-        draining?.close(1000,null)
+        val old = draining ?: return
+        old.close(1000,null)
         draining = null
-        while (deferred.isNotEmpty()) speaker.play(deferred.removeFirst())
+        speaker.endPhrase()
+        while (deferred.isNotEmpty()) {
+            val part = deferred.removeFirst()
+            if (part.isEmpty()) speaker.endPhrase() else speaker.play(part)
+        }
     }
 
     @Synchronized private fun failed(ws: WebSocket, kind: State) {
@@ -94,11 +131,16 @@ class Session(private val c: Context, private val secret: String, private val st
         current = null
         ready = false
         ws.cancel()
-        pending.clear()
+        active = false
+        if (kind != State.RETRY) pending.clear()
         when (kind) {
             State.OPTIONS,State.KEY -> { fatal(kind); return }
             State.WAITING -> retryAt = 0L
-            else -> retryAt = SystemClock.elapsedRealtime() + cooldown(failures++,kind == State.QUOTA)
+            else -> {
+                val delay = cooldown(failures++,kind == State.QUOTA)
+                retryAt = SystemClock.elapsedRealtime() + delay
+                main.postDelayed({ synchronized(this) { if (previous == kind) start() } },delay)
+            }
         }
         show(kind)
     }
@@ -110,7 +152,7 @@ class Session(private val c: Context, private val secret: String, private val st
             data.optJSONObject("error")?.let { failed(ws,failureKind(it.optInt("code"),it.toString())); return }
             if (ws === current && data.has("setupComplete")) {
                 ready = true
-                show(State.LIVE)
+                show(if (active || pending.isNotEmpty()) State.LIVE else State.WAITING)
                 while (pending.isNotEmpty()) if (!ws.send(pending.removeFirst())) { failed(ws,State.RETRY); return }
                 main.postDelayed({ synchronized(this) { if (current === ws) failures = 0 } },90000)
             }
@@ -120,7 +162,11 @@ class Session(private val c: Context, private val secret: String, private val st
                     if (draining != null) deferred.addLast(it) else speaker.play(it)
                 } else speaker.play(it)
             }
-            if (ws === draining && data.optJSONObject("serverContent")?.optBoolean("turnComplete") == true) finishDrain()
+            if (data.optJSONObject("serverContent")?.optBoolean("turnComplete") == true) {
+                if (ws === draining) finishDrain()
+                else if (draining == null) speaker.endPhrase()
+                else deferred.addLast(ByteArray(0))
+            }
             if (ws === current && data.has("goAway")) {
                 finishDrain()
                 ws.send(GoogleLive.end)
@@ -129,7 +175,7 @@ class Session(private val c: Context, private val secret: String, private val st
                 connect()
                 main.postDelayed({ synchronized(this) { if (ws === draining) finishDrain() } },3500)
             }
-        } catch (_: Exception) { failed(ws,State.OPTIONS) }
+        } catch (_: Exception) { failed(ws,State.RETRY) }
     }
 
     private val listener = object : WebSocketListener() {

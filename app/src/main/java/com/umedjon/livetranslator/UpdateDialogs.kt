@@ -4,7 +4,6 @@ import android.Manifest
 import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Color
 import android.net.Uri
 import android.os.*
 import android.provider.Settings
@@ -101,13 +100,14 @@ class UpdateDialogs(private val a: MainActivity) {
         else a.startActivityForResult(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+a.packageName)),4)
     }
     private fun showDownload(builder: AlertDialog.Builder) = with(a) {
+        val colors = Palette(darkMode)
         val root = LinearLayout(a).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(22),dp(12),dp(22),dp(8))
         }
         fun label() = TextView(a).apply {
             textSize = 17f
-            setTextColor(Color.DKGRAY)
+            setTextColor(colors.ink)
             setPadding(0,dp(6),0,dp(6))
             root.addView(this)
         }
@@ -121,10 +121,9 @@ class UpdateDialogs(private val a: MainActivity) {
         fun action(name: String, run: ()->Unit) {
             root.addView(Button(a).apply {
                 text = name
-                isAllCaps = false
-                minHeight = dp(52)
+                skin(colors.accent,colors.tint,true)
                 setOnClickListener { run() }
-            },LinearLayout.LayoutParams(-1,-2))
+            },LinearLayout.LayoutParams(-1,-2).apply { topMargin = dp(6) })
         }
         action(tr("Продолжить загрузку в фоне","Continue in background")) { ensureNotifications() }
         action(tr("Отменить загрузку","Cancel download")) { Updates.active?.cancel() }

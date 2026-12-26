@@ -55,7 +55,7 @@ object GoogleLive {
                 if (!it.isSuccessful) throw HttpError(it.code)
                 JSONObject(it.body!!.string())
             }
-            val voices = page.getJSONArray("voices")
+            val voices = page.optJSONArray("voices") ?: JSONArray()
             for (i in 0 until voices.length()) {
                 val v = voices.getJSONObject(i)
                 if (v.optString("type","prebuilt").equals("prebuilt",true)) {
@@ -70,12 +70,17 @@ object GoogleLive {
     }
 }
 
-// Energy per 10 ms window keeps soft onsets. Never send a digital silence frame.
+// Capture supplies 100 ms of mono PCM16 at 16 kHz per frame.
 class VoiceGate {
+    private val lead = ArrayDeque<ByteArray>(2)
     private var speaking = false
     private var quiet = 0
     private var floor = 12.0
-    fun accept(frame: ByteArray, send: (ByteArray?) -> Unit): Boolean {
+    private var heardSpeech = false
+    private var silence = 0
+    private var restart = false
+
+    fun accept(frame: ByteArray, onRestart: () -> Unit = {}, send: (ByteArray?) -> Unit): Boolean {
         var peak = 0.0
         var power = 0.0
         for (i in frame.indices step 2) {
@@ -83,14 +88,27 @@ class VoiceGate {
             power += sample.toDouble()*sample
             if (i % 320 == 318) { peak = maxOf(peak,sqrt(power/160)); power = 0.0 }
         }
+        // Only digital silence indicates a stopped source. Keep a soft onset after the gap.
+        silence = if (peak == 0.0) minOf(17,silence+1) else 0
+        if (heardSpeech && silence == 17) restart = true
         if (peak < maxOf(45.0, floor*3)) floor = floor*0.9 + peak*0.1
         if (peak >= maxOf(38.0, minOf(140.0,floor*2.6))) {
+            if (restart) onRestart()
+            restart = false
+            heardSpeech = true
             quiet = 0
             speaking = true
+            while (lead.isNotEmpty()) send(lead.removeFirst())
             send(frame)
-        } else if (speaking && ++quiet >= 5) {
-            speaking = false
-            send(null)
+        } else if (speaking) {
+            send(frame)
+            if (++quiet == 12) {
+                speaking = false
+                send(null)
+            }
+        } else {
+            if (lead.size == 2) lead.removeFirst()
+            lead.addLast(frame)
         }
         return peak > 0
     }

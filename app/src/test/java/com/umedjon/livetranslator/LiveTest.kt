@@ -36,18 +36,51 @@ class LiveTest {
         GoogleLive.audio(packet) { list.add(it) }
         assertArrayEquals(byteArrayOf(1,2),list.single())
     }
-    @Test fun sendsNoSilenceAndFlushesOnce() {
+    private val speech = ByteArray(3200) { if (it%2==0) 0 else 3 }
+    private val silence = ByteArray(3200)
+    private val soft = ByteArray(3200) { if (it%2==0) 7 else 0 }
+
+    @Test fun preRollAndTailAreOrderedAndEndOnce() {
         val vad = VoiceGate()
         val sent = mutableListOf<ByteArray?>()
-        repeat(50) { vad.accept(ByteArray(3200)) { sent.add(it) } }
+        fun feed(frame: ByteArray) { vad.accept(frame) { sent.add(it) } }
+        repeat(50) { feed(silence) }
+        feed(soft)
         assertTrue(sent.isEmpty())
-        val chunk = ByteArray(3200) { if (it%2==0) 0 else 3 }
-        vad.accept(chunk) { sent.add(it) }
-        repeat(20) { vad.accept(ByteArray(3200)) { sent.add(it) } }
-        assertEquals(2,sent.size)
-        assertSame(chunk,sent.first())
+        feed(speech)
+        assertEquals(listOf(silence,soft,speech),sent)
+        repeat(11) { feed(silence) }
+        feed(speech)
+        assertFalse(null in sent)
+        repeat(20) { feed(silence) }
+        assertEquals(28,sent.size)
+        assertTrue(sent.takeLast(13).dropLast(1).all { it === silence })
         assertNull(sent.last())
     }
+
+    @Test fun resetComesBeforeNewOnsetOnlyAfterFullGap() {
+        val gate = VoiceGate()
+        val events = mutableListOf<String>()
+        fun feed(part: ByteArray) {
+            gate.accept(part,{ events.add("reset") }) {
+                events.add(when(it) { speech -> "speech"; soft -> "soft"; null -> "end"; else -> "zero" })
+            }
+        }
+        repeat(30) { feed(silence) }
+        feed(speech)
+        repeat(16) { feed(silence) }
+        feed(speech)
+        repeat(25) { feed(soft) }
+        feed(speech)
+        repeat(17) { feed(silence) }
+        feed(soft)
+        assertFalse("reset" in events)
+        feed(speech)
+        feed(speech)
+        assertEquals(listOf("reset","zero","soft","speech","speech"),events.takeLast(5))
+        assertEquals(1,events.count { it=="reset" })
+    }
+
     @Test fun modelCrud() {
         val add = Models(listOf(MODEL),MODEL).change(null,"models/future-4.1")
         assertEquals("future-4.1",add.selected)

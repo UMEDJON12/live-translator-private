@@ -22,6 +22,7 @@ fun Context.openIntent(action: String = "home"): PendingIntent = PendingIntent.g
 val Context.startLabel get() = tr("Запустить","Start")
 val Context.pauseLabel get() = tr("Пауза","Pause")
 val Context.resumeLabel get() = tr("Продолжить","Resume")
+val Context.resetLabel get() = tr("Сбросить перевод","Reset translation")
 val Context.stopLabel get() = tr("Полностью остановить","Stop completely")
 fun Context.dp(value: Int) = (resources.displayMetrics.density*value+0.5f).toInt()
 
@@ -46,9 +47,12 @@ object Control {
         }
         fun command(cmd: String) = PendingIntent.getService(c,0,Intent(c,LiveService::class.java).setAction(cmd),IMMUTABLE)
         if (!running) action(startLabel,openIntent(START))
-        else if (controls != "float" || !Settings.canDrawOverlays(c)) {
-            if (state == State.PAUSED) action(resumeLabel, command("resume")) else action(pauseLabel,command("pause"))
-            action(stopLabel,command("stop"))
+        else {
+            if (state != State.PAUSED) action(resetLabel,command("reset"))
+            if (controls != "float" || !Settings.canDrawOverlays(c)) {
+                if (state == State.PAUSED) action(resumeLabel, command("resume")) else action(pauseLabel,command("pause"))
+                action(stopLabel,command("stop"))
+            }
         }
         n.build()
     }
@@ -72,7 +76,11 @@ class LiveService : Service() {
         override fun onStop() { if (projection != null) stop() }
     }
     private val accessObserver = object : ContentObserver(main) {
-        override fun onChange(selfChange: Boolean) { reconfigure() }
+        override fun onChange(selfChange: Boolean) {
+            // Never continue using a filter that could include a newly enabled reader.
+            val capture = input ?: return
+            if (!capture.excludedIds.containsAll(excluded(this@LiveService))) stop()
+        }
     }
     override fun onBind(intent: Intent?) = null
 
@@ -93,6 +101,7 @@ class LiveService : Service() {
                     begin()
                 } catch (_: Exception) { stop(State.DENIED) }
             }
+            "reset" -> reset()
             "pause" -> if (session != null) toggle()
             "resume" -> if (projection != null && session == null) begin()
             "stop" -> stop()
@@ -110,18 +119,24 @@ class LiveService : Service() {
         try {
             val s = Session(this,key,{ state -> main.post { if (id == generation) Control.update(this,state) } },::fail)
             session = s
-            input = MediaInput(this,mp,s::push,s::blocked) { fail(State.AUDIO) }
-            input!!.start()
-            Control.update(this,State.WAITING)
+            s.start()
+            if (input == null) {
+                val capture = MediaInput(this,mp) {
+                    main.post { if (projection === mp) stop(State.AUDIO) }
+                }
+                input = capture
+                capture.attach(s)
+                capture.start()
+            } else input?.attach(s)
         } catch (_: Exception) { stop(State.AUDIO) }
     }
     private fun silence() {
         generation++
+        input?.attach(null)
         session?.close()
         session = null
-        input?.close()
-        input = null
     }
+    fun reset() { input?.reset() }
     fun toggle() {
         if (session == null) begin() else {
             silence()
@@ -133,6 +148,8 @@ class LiveService : Service() {
     }
     fun stop(reason: State = State.STOPPED) {
         silence()
+        input?.close()
+        input = null
         contentResolver.unregisterContentObserver(accessObserver)
         val old = projection
         projection = null
@@ -146,42 +163,85 @@ class LiveService : Service() {
         stopSelf()
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        refresh()
+    }
+
     fun refresh() {
         if (Control.live !== this) return
         notifications.notify(19,Control.notification(this))
         if (controls == "panel" || !Settings.canDrawOverlays(this)) { removeBubble(); return }
+        val colors = Palette(darkMode)
         if (bubble == null) {
             val panel = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setBackgroundColor(0xff073732.toInt())
-                setPadding(dp(4),dp(4),dp(4),dp(4))
+                setPadding(dp(6),dp(6),dp(6),dp(6))
+                addView(TextView(this@LiveService).apply {
+                    textSize = 14f
+                    gravity = Gravity.CENTER
+                    setPadding(dp(4),dp(6),dp(4),dp(6))
+                },LinearLayout.LayoutParams(-1,-2))
             }
             val params = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                 PixelFormat.TRANSLUCENT).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
-            for (i in 0..1) panel.addView(Button(this).apply {
-                isAllCaps = false
-                minHeight = dp(48)
+            for (i in 1..3) panel.addView(Button(this).apply {
                 isFocusable = true
-                setOnClickListener { if (i == 0) toggle() else stop() }
+                setOnClickListener { when (i) { 1 -> toggle(); 2 -> reset(); else -> stop() } }
                 setOnLongClickListener {
                     params.gravity = if (params.gravity and Gravity.END == Gravity.END)
                         Gravity.START or Gravity.CENTER_VERTICAL else Gravity.END or Gravity.CENTER_VERTICAL
                     windows.updateViewLayout(panel,params)
                     true
                 }
-            })
+                accessibilityDelegate = object : View.AccessibilityDelegate() {
+                    override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+                        super.onInitializeAccessibilityNodeInfo(host,info)
+                        info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction(
+                            android.view.accessibility.AccessibilityNodeInfo.ACTION_LONG_CLICK,
+                            tr("Переместить к другому краю","Move to other edge")))
+                    }
+                }
+            },LinearLayout.LayoutParams(-1,-2).apply { topMargin = dp(3) })
             runCatching { windows.addView(panel,params); bubble = panel }.onFailure {
                 save("controls","panel")
                 notifications.notify(19,Control.notification(this))
             }
         }
-        (bubble?.getChildAt(0) as? Button)?.apply {
-            text = if (session == null) resumeLabel else pauseLabel
-            contentDescription = "$text. " + describe(Control.state)
+        val panel = bubble ?: return
+        panel.background = surface(colors.card,20,colors.edge)
+        val caption = when (Control.state) {
+            State.LIVE -> tr("Активно","Live")
+            State.CONNECTING -> tr("Подключение","Connecting")
+            State.WAITING -> tr("Ожидание","Waiting")
+            State.PAUSED -> tr("На паузе","Paused")
+            State.RETRY -> tr("Повтор","Retrying")
+            State.QUOTA -> tr("Лимит","Quota")
+            else -> tr("Нет звука","No audio")
         }
-        (bubble?.getChildAt(1) as? Button)?.apply { text = tr("Стоп","Stop"); contentDescription = stopLabel }
+        (panel.getChildAt(0) as TextView).apply {
+            accessibilityLiveRegion = if (Control.render == null) View.ACCESSIBILITY_LIVE_REGION_POLITE
+                else View.ACCESSIBILITY_LIVE_REGION_NONE
+            setTextColor(if (Control.state in listOf(State.BLOCKED,State.QUOTA,State.RETRY)) colors.danger else colors.muted)
+            if (text.toString() != caption) text = caption
+        }
+        (panel.getChildAt(1) as Button).apply {
+            skin(colors.onAccent,colors.accent,true)
+            text = if (session == null) resumeLabel else pauseLabel
+        }
+        (panel.getChildAt(2) as Button).apply {
+            skin(colors.accent,colors.tint,true)
+            text = tr("Сбросить","Reset")
+            contentDescription = resetLabel
+            visibility = if (session == null) View.GONE else View.VISIBLE
+        }
+        (panel.getChildAt(3) as Button).apply {
+            skin(colors.danger,android.graphics.Color.TRANSPARENT,true)
+            text = tr("Стоп","Stop")
+            contentDescription = stopLabel
+        }
     }
     private fun removeBubble() {
         bubble?.let { runCatching { windows.removeViewImmediate(it) } }

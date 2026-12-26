@@ -1,12 +1,36 @@
 <resources>
     <string name="app_name">Live Translator</string>
     <style name="Theme.Live" parent="android:style/Theme.Material.Light.NoActionBar">
-        <item name="android:fontFamily">sans</item>
-        <item name="android:colorAccent">#00695C</item>
-        <item name="android:windowBackground">#F4F7F7</item>
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:colorAccent">#00675E</item>
+        <item name="android:windowBackground">#F2F6F6</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowLightNavigationBar">true</item>
-        <item name="android:statusBarColor">#F4F7F7</item>
-        <item name="android:navigationBarColor">#F4F7F7</item>
+        <item name="android:statusBarColor">#F2F6F6</item>
+        <item name="android:navigationBarColor">#F2F6F6</item>
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="android:alertDialogTheme">@style/DialogLive</item>
+    </style>
+    <style name="Theme.Live.Dark" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:colorAccent">#82DECC</item>
+        <item name="android:windowBackground">#0D1519</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:statusBarColor">#0D1519</item>
+        <item name="android:navigationBarColor">#0D1519</item>
+        <item name="android:alertDialogTheme">@style/DialogLiveDark</item>
+    </style>
+    <style name="DialogLive" parent="android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorAccent">#00675E</item>
+        <item name="android:windowBackground">@drawable/dialog_light</item>
+        <item name="android:textColorPrimary">#122F36</item>
+        <item name="android:textColorSecondary">#496168</item>
+    </style>
+    <style name="DialogLiveDark" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#82DECC</item>
+        <item name="android:windowBackground">@drawable/dialog_dark</item>
+        <item name="android:textColorPrimary">#F2F8F9</item>
+        <item name="android:textColorSecondary">#B3C7CC</item>
     </style>
 </resources>

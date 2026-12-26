@@ -30,8 +30,6 @@ class MainActivity : Activity() {
     private var pendingOverlay = ""
     private var checking = false
     private val updateUi by lazy { UpdateDialogs(this) }
-    private val green = 0xff006559.toInt()
-    private val ink = 0xff112f31.toInt()
     private val back by lazy {
         if (Build.VERSION.SDK_INT >= 33) android.window.OnBackInvokedCallback { navigateBack() } else null
     }
@@ -42,14 +40,25 @@ class MainActivity : Activity() {
             Configuration(base.resources.configuration).apply { setLocale(Locale.forLanguageTag(tag)) }))
     }
     override fun onCreate(state: Bundle?) {
+        setTheme(if (darkMode) R.style.Theme_Live_Dark else R.style.Theme_Live)
         super.onCreate(state)
         if (!prefs.contains("target")) save("target",target)
         pendingOverlay = state?.getString("overlay").orEmpty()
+        settingsY = state?.getInt("settingsY") ?: 0
         navigate(state?.getString("page") ?: "home")
+        if (state != null) scroll.post {
+            scroll.scrollTo(0,state.getInt("scroll"))
+            if (page == "settings" && state.getBoolean("themeFocus")) {
+                themeButton.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS,null)
+            }
+        }
         Updates.schedule(this)
         if (state == null) handle(intent)
     }
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putInt("scroll",scroll.scrollY)
+        outState.putInt("settingsY",settingsY)
+        outState.putBoolean("themeFocus",restoreThemeFocus)
         outState.putString("page",page)
         outState.putString("overlay",pendingOverlay)
         super.onSaveInstanceState(outState)
@@ -79,6 +88,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         Updates.foreground = false
         Control.render = null
+        Control.live?.refresh()
         Updates.render = null
         updateUi.pause()
         super.onPause()
@@ -95,18 +105,31 @@ class MainActivity : Activity() {
             else -> finish()
         }
     }
+    private lateinit var scroll: ScrollView
+    private lateinit var column: LinearLayout
+    private lateinit var resetButton: Button
+    private lateinit var indicator: GradientDrawable
+    private lateinit var themeButton: Button
+    private val colors by lazy { Palette(darkMode) }
+    private var restoreThemeFocus = false
+    private var settingsY = 0
+
     private fun navigate(where: String) {
         if (Build.VERSION.SDK_INT >= 33) {
             if (page != "home") onBackInvokedDispatcher.unregisterOnBackInvokedCallback(back!!)
             if (where != "home") onBackInvokedDispatcher.registerOnBackInvokedCallback(0,back!!)
         }
+        if (::scroll.isInitialized && page == "settings") settingsY = scroll.scrollY
         page = where
         updateRender = null
+        val gutter = maxOf(dp(16),(resources.displayMetrics.widthPixels-dp(620))/2)
         body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20),dp(16),dp(20),dp(28))
+            setPadding(gutter,dp(10),gutter,dp(28))
         }
-        val scroll = ScrollView(this).apply {
+        column = body
+        scroll = ScrollView(this).apply {
+            setBackgroundColor(colors.canvas)
             addView(body)
             if (Build.VERSION.SDK_INT >= 30) setOnApplyWindowInsetsListener { view, insets ->
                 val i = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
@@ -115,7 +138,10 @@ class MainActivity : Activity() {
             }
         }
         setContentView(scroll)
-        if (where != "home") button(tr("Назад","Back")) { navigateBack() }
+        if (where != "home") button(tr("Назад","Back")) { navigateBack() }.apply {
+            skin(colors.accent,Color.TRANSPARENT)
+            symbol(R.drawable.ic_back,colors.accent)
+        }
         val label = when(where) {
             "home" -> titleLive
             "settings" -> tr("Настройки","Settings")
@@ -123,66 +149,136 @@ class MainActivity : Activity() {
         }
         title = label
         body.accessibilityPaneTitle = label
-        line(label,28,true)
+        line(label,29,true)
         when(where) {
             "home" -> home()
-            "settings" -> settings()
-            "updates" -> updateScreen()
+            "settings" -> {
+                settings()
+                scroll.post { if (page == "settings") scroll.scrollTo(0,settingsY) }
+            }
+            "updates" -> { card(); updateScreen() }
         }
     }
 
-    private fun add(v: View) {
-        body.addView(v, LinearLayout.LayoutParams(-1,-2).apply { topMargin = dp(8) })
+    private fun card(hero: Boolean = false) {
+        column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = if (hero) GradientDrawable(GradientDrawable.Orientation.TL_BR,colors.hero).apply {
+                cornerRadius = dp(26).toFloat()
+            } else surface(colors.card,20,colors.edge)
+            val pad = dp(if (hero) 18 else 6)
+            setPadding(pad,pad,pad,pad)
+            elevation = dp(if (hero) 3 else 1).toFloat()
+        }
+        body.addView(column,LinearLayout.LayoutParams(-1,-2).apply { topMargin = dp(8) })
     }
-    private fun line(textLabel: String, size: Int = 16, heading: Boolean = false) = TextView(this).apply {
-        text = textLabel
-        textSize = size.toFloat()
-        setTextColor(if (heading) green else ink)
-        if (heading) { isAccessibilityHeading = true; setTypeface(typeface,1) }
-        setPadding(dp(3),dp(if (heading) 12 else 4),dp(3),dp(5))
-        add(this)
+
+    private fun add(v: View, gap: Int = 0) {
+        column.addView(v, LinearLayout.LayoutParams(-1,if (v is SeekBar) dp(56) else -2).apply { topMargin = dp(gap) })
     }
+
+    private fun line(textLabel: String, size: Int = 15, heading: Boolean = false): TextView {
+        if (heading) column = body
+        val label = TextView(this).apply {
+            text = textLabel
+            textSize = size.toFloat()
+            setTextColor(if (heading) colors.ink else colors.muted)
+            setLineSpacing(0f,1.12f)
+            if (heading) {
+                isAccessibilityHeading = true
+                setTypeface(typeface,1)
+                letterSpacing = -0.02f
+                setPadding(dp(4),dp(if (size < 25) 18 else 6),dp(4),dp(4))
+            } else setPadding(dp(14),dp(8),dp(14),dp(8))
+            add(this)
+        }
+        if (heading && size < 25) card()
+        return label
+    }
+
     private fun button(label: String, filled: Boolean = false, clicked: ()->Unit) = Button(this).apply {
         text = label
-        isAllCaps = false
-        textSize = 17f
-        minHeight = dp(54)
-        setTextColor(if (filled) Color.WHITE else ink)
-        gravity = Gravity.CENTER_VERTICAL or if (filled) Gravity.CENTER_HORIZONTAL else Gravity.START
-        setPadding(dp(16),dp(12),dp(16),dp(12))
-        background = android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x3386cec4),
-            GradientDrawable().apply { cornerRadius = dp(15).toFloat(); setColor(if (filled) green else Color.WHITE) },null)
+        skin(if (filled) colors.onAccent else colors.accent,if (filled) colors.accent else Color.TRANSPARENT,filled)
         setOnClickListener { clicked() }
         add(this)
     }
+
     private fun toggle(label: String, name: String, default: Boolean = false, changed: ()->Unit = {}) {
         add(Switch(this).apply {
             text = label
-            textSize = 17f
-            minHeight = dp(54)
-            setTextColor(ink)
+            textSize = 16f
+            minHeight = dp(56)
+            setPadding(dp(14),dp(10),dp(14),dp(10))
+            setTextColor(colors.ink)
             switchPadding = dp(12)
             isChecked = prefs.getBoolean(name,default)
-            setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean(name,on).apply(); changed() }
+            fun announceState(on: Boolean) {
+                if (Build.VERSION.SDK_INT >= 30) stateDescription = if (on) tr("Включено","On") else tr("Выключено","Off")
+            }
+            announceState(isChecked)
+            setOnCheckedChangeListener { _, on ->
+                prefs.edit().putBoolean(name,on).apply()
+                announceState(on)
+                changed()
+            }
         })
     }
     private fun TextView.update(s: String) { if (text.toString() != s) text = s }
     private fun message(s: String) { Toast.makeText(this,s,Toast.LENGTH_LONG).show() }
+
     private fun home() {
-        status = line("",19).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
-        primary = button(startLabel,true) { Control.live?.toggle() ?: start() }
-        stop = button(stopLabel) { Control.live?.stop() }
+        card(true)
+        add(TextView(this).apply {
+            text = "Gemini Live"
+            textSize = 15f
+            letterSpacing = 0.04f
+            setTextColor(colors.mint)
+            val wave = getDrawable(R.drawable.wave)!!.mutate().apply { setTint(colors.mint) }
+            setCompoundDrawablesRelativeWithIntrinsicBounds(null,null,wave,null)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        })
+        indicator = surface(State.STOPPED.indicator(),6).apply { setSize(dp(12),dp(12)) }
+        status = TextView(this).apply {
+            textSize = 21f
+            setTypeface(typeface,1)
+            setTextColor(Color.WHITE)
+            compoundDrawablePadding = dp(10)
+            setCompoundDrawablesRelativeWithIntrinsicBounds(indicator,null,null,null)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPadding(0,dp(14),0,dp(20))
+            add(this)
+        }
+        primary = button(startLabel,true) { Control.live?.toggle() ?: start() }.apply {
+            skin(colors.deep,colors.mint,true,18)
+            textSize = 18f
+            minHeight = dp(56)
+        }
+        resetButton = button(resetLabel) { Control.live?.reset() }.apply {
+            skin(Color.WHITE,0x18ffffff)
+            symbol(R.drawable.ic_reset,colors.mint)
+            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(10)
+        }
+        stop = button(stopLabel) { Control.live?.stop() }.apply {
+            skin(0xffffcfce.toInt(),Color.TRANSPARENT)
+            symbol(R.drawable.ic_stop,currentTextColor)
+        }
         line(tr("Параметры перевода","Translation"),20,true)
         choices()
-        button(tr("Настройки","Settings")) { navigate("settings") }
+        card()
+        button(tr("Настройки","Settings")) { navigate("settings") }.apply {
+            symbol(R.drawable.ic_sliders,colors.accent)
+        }
+        column = body
         line(tr("В Gemini отправляется только медиазвук. Микрофон и изображение экрана не используются.",
-            "Only media audio goes to Gemini. The microphone and screen image are never used."))
+            "Only media audio goes to Gemini. The microphone and screen image are never used."),14)
         render()
     }
     private fun render() {
-        status.update(if (!Control.running && Control.state == State.STOPPED && value("secret").isEmpty())
-            tr("Добавьте API-ключ в настройках","Add an API key in Settings") else describe(Control.state))
+        val missing = !Control.running && Control.state == State.STOPPED && value("secret").isEmpty()
+        indicator.setColor(if (missing) State.PAUSED.indicator() else Control.state.indicator())
+        status.update(if (missing) tr("Добавьте API-ключ в настройках","Add an API key in Settings") else describe(Control.state))
         primary.update(when { !Control.running -> startLabel; Control.state == State.PAUSED -> resumeLabel; else -> pauseLabel })
+        resetButton.visibility = if (Control.running && Control.state != State.PAUSED) View.VISIBLE else View.GONE
         stop.visibility = if (Control.running) View.VISIBLE else View.GONE
         updateChoices()
     }
@@ -252,27 +348,89 @@ class MainActivity : Activity() {
         updateChoices()
     }
     private fun changed() { updateChoices(); Control.live?.reconfigure() }
-    private fun updateChoices() {
-        targetButton.update(tr("Язык перевода","Target language")+" · "+languageName(target))
-        voiceButton.update(tr("Голос","Voice")+" · "+voiceId.ifEmpty { autoVoice })
-        modelButton.update(tr("Модель","Model")+" · "+modelId)
+    private fun Button.choice(label: String, current: String, id: Int) {
+        val caption = "$label\n$current"
+        if (text.toString() == caption) return
+        text = SpannableString(caption).apply {
+            setSpan(android.text.style.RelativeSizeSpan(0.87f),0,label.length,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            setSpan(android.text.style.ForegroundColorSpan(colors.muted),0,label.length,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        setTextColor(colors.ink)
+        setLineSpacing(dp(2).toFloat(),1f)
+        symbol(id,colors.accent)
+        val arrow = getDrawable(R.drawable.ic_arrow)!!.mutate().apply { setTint(colors.muted) }
+        setCompoundDrawablesRelativeWithIntrinsicBounds(compoundDrawablesRelative[0],null,arrow,null)
+        contentDescription = "$label. $current"
     }
-    private fun search(titleText: String, options: List<String>, selected: Int, choose: (Int)->Unit) {
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+    private fun updateChoices() {
+        targetButton.choice(tr("Язык перевода","Target language"),languageName(target),R.drawable.ic_language)
+        voiceButton.choice(tr("Голос","Voice"),voiceId.ifEmpty { autoVoice },R.drawable.wave)
+        modelButton.choice(tr("Модель","Model"),modelId,R.drawable.ic_model)
+    }
+
+    private fun search(titleText: String, options: List<String>, selected: Int,
+                       searchable: Boolean = true, choose: (Int)->Unit) {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12),dp(12),dp(12),0)
+        }
         val input = EditText(this).apply {
             hint = tr("Поиск","Search")
             setSingleLine()
+            setHintTextColor(colors.muted)
+            setTextColor(colors.ink)
+            minHeight = dp(52)
+            background = surface(colors.canvas,14,colors.edge)
+            setPadding(dp(14),dp(8),dp(14),dp(8))
         }
-        root.addView(input)
-        val list = ListView(this).apply { choiceMode = ListView.CHOICE_MODE_SINGLE }
-        root.addView(list, LinearLayout.LayoutParams(-1, (resources.displayMetrics.heightPixels * 0.52).toInt()))
+        if (searchable) root.addView(input)
+        val empty = TextView(this).apply {
+            text = tr("Ничего не найдено","No matches")
+            setTextColor(colors.muted)
+            setPadding(dp(14),dp(16),dp(14),dp(16))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            visibility = View.GONE
+        }
+        root.addView(empty)
+        val list = ListView(this).apply {
+            choiceMode = ListView.CHOICE_MODE_SINGLE
+            divider = null
+            dividerHeight = dp(3)
+            layoutDirection = View.LAYOUT_DIRECTION_LOCALE
+            emptyView = empty
+        }
+        val height = if (searchable) (resources.displayMetrics.heightPixels*0.5).toInt() else -2
+        root.addView(list,LinearLayout.LayoutParams(-1,height).apply { topMargin = dp(10) })
         val dialog = AlertDialog.Builder(this).setTitle(titleText).setView(root)
             .setNegativeButton(android.R.string.cancel,null).create()
         fun filter(q: String) {
             val ids = options.indices.filter { options[it].contains(q.trim(),true) }
-            list.adapter = ArrayAdapter(this,android.R.layout.simple_list_item_single_choice,ids.map { options[it] })
+            list.clearChoices()
+            list.adapter = object : BaseAdapter() {
+                override fun getCount() = ids.size
+                override fun getItem(position: Int) = options[ids[position]]
+                override fun getItemId(position: Int) = ids[position].toLong()
+                override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                    val chosen = ids[position] == selected
+                    return ((convertView as? CheckedTextView) ?: CheckedTextView(this@MainActivity)).apply {
+                        text = getItem(position)
+                        textSize = 16f
+                        gravity = Gravity.CENTER_VERTICAL
+                        minHeight = dp(54)
+                        isChecked = chosen
+                        checkMarkDrawable = if (chosen) getDrawable(R.drawable.ic_check)!!.mutate().apply { setTint(colors.accent) } else null
+                        setPadding(dp(14),dp(10),dp(14),dp(10))
+                        background = if (chosen) surface(colors.tint,14) else null
+                        setTextColor(if (chosen) colors.accent else colors.ink)
+                    }
+                }
+            }
             val pos = ids.indexOf(selected)
-            if (pos>=0) list.setItemChecked(pos,true)
+            if (pos >= 0) {
+                list.setItemChecked(pos,true)
+                if (q.isBlank()) list.setSelection(pos)
+            }
             list.setOnItemClickListener { _,_,i,_ -> dialog.dismiss(); choose(ids[i]) }
         }
         input.addTextChangedListener(object : TextWatcher {
@@ -282,7 +440,8 @@ class MainActivity : Activity() {
         })
         filter("")
         dialog.show()
-        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN)
     }
     private fun chooseVoice() {
         val cache = value("voices")
@@ -319,12 +478,40 @@ class MainActivity : Activity() {
     }
 
     private fun settings() {
+        line(tr("Оформление","Appearance"),20,true)
+        val themes = listOf("system","light","dark")
+        val themeNames = listOf(tr("Системная","System"),tr("Светлая","Light"),tr("Тёмная","Dark"))
+        val themeTitle = tr("Тема","Theme")
+        val currentTheme = themes.indexOf(value("theme","system")).coerceAtLeast(0)
+        themeButton = button("") {
+            search(themeTitle,themeNames,currentTheme,false) { i ->
+                if (i != currentTheme) {
+                    restoreThemeFocus = getSystemService(android.view.accessibility.AccessibilityManager::class.java)?.isTouchExplorationEnabled == true
+                    save("theme",themes[i])
+                    Control.live?.refresh()
+                    recreate()
+                }
+            }
+        }.apply { choice(themeTitle,themeNames[currentTheme],R.drawable.ic_theme) }
+        val langs = listOf("","ru","en")
+        val titles = listOf(tr("Системный","System"),"Русский","English")
+        val uiTitle = tr("Язык интерфейса","Interface language")
+        val uiIndex = langs.indexOf(value("ui")).coerceAtLeast(0)
+        button("") {
+            search(uiTitle,titles,uiIndex,false) { i ->
+                save("ui",langs[i])
+                Control.live?.refresh()
+                recreate()
+            }
+        }.choice(uiTitle,titles[uiIndex],R.drawable.ic_language)
         line("Google AI Studio",20,true)
         val keyState = line(if (value("secret").isEmpty()) describe(State.KEY) else tr("Ключ сохранён","Key saved")).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         button(tr("Ввести или заменить API-ключ","Enter or replace API key")) {
             val field = EditText(this).apply {
+                minHeight = dp(56)
+                setPadding(dp(24),dp(12),dp(24),dp(12))
                 hint = "API key"
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
                 isSaveEnabled = false
@@ -368,7 +555,12 @@ class MainActivity : Activity() {
         }
         button(tr("Обновить список голосов","Refresh voice list")) { loadVoices(false) }
         toggle(tr("Озвучивать речь на выбранном языке","Echo speech already in target language"),"echo") { changed() }
-        toggle(tr("Приглушать видео во время перевода","Lower video volume during translation"),"duck")
+        line(tr("Звук","Audio"),20,true)
+        toggle(tr("Сбрасывать прошлый перевод при паузе/смене аудио",
+            "Reset previous translation after a pause or audio change"),"autoReset",true)
+        line(tr("При новой речи после 1,7 секунды тишины старый перевод прервётся.",
+            "New speech after 1.7 seconds of silence stops the previous translation."))
+        toggle(tr("Приглушать оригинал во время перевода","Lower original audio during translation"),"duck",true)
         line(tr("Если видео встаёт на паузу, выключите приглушение.","If playback pauses, disable volume lowering."))
         val label = tr("Громкость перевода","Translation volume")
         val volumeText = line("$label · $volume%").apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
@@ -392,29 +584,22 @@ class MainActivity : Activity() {
         line(tr("Управление","Controls"),20,true)
         val names = listOf(tr("Панель уведомлений","Notification panel"),tr("Плавающая кнопка","Floating control"),tr("Оба варианта","Both"))
         val modes = listOf("panel","float","both")
-        button(names[modes.indexOf(controls)]) {
-            AlertDialog.Builder(this).setTitle(tr("Способ управления","Control mode")).setItems(names.toTypedArray()) { _,i ->
+        val controlTitle = tr("Способ управления","Control mode")
+        button("") {
+            search(controlTitle,names,modes.indexOf(controls),false) { i ->
                 if (i != 0 && !Settings.canDrawOverlays(this)) {
                     pendingOverlay = modes[i]
                     startActivityForResult(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:$packageName")),3)
                 } else selectControls(modes[i])
-            }.show()
-        }
+            }
+        }.choice(controlTitle,names[modes.indexOf(controls)],R.drawable.ic_sliders)
         toggle(tr("Оставлять уведомление после остановки","Keep notification when stopped"),"persistent",true) { Control.idle(this) }
         line(tr("При захвате Android требует уведомление. Долгое нажатие переносит плавающую кнопку на другой край.",
             "Android requires a notification during capture. Long press a floating control to switch sides."))
         button(tr("Разрешения уведомлений","Notification permissions")) {
             startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE,packageName))
         }
-        val langs = listOf("","ru","en")
-        val titles = listOf(tr("Системный","System"),"Русский","English")
-        button(tr("Язык интерфейса","Interface language")+" · "+titles[langs.indexOf(value("ui"))]) {
-            AlertDialog.Builder(this).setItems(titles.toTypedArray()) { _,i ->
-                save("ui",langs[i])
-                Control.live?.refresh()
-                recreate()
-            }.show()
-        }
+        card()
         button(tr("Обновления приложения","App updates")) { navigate("updates") }
     }
     private fun selectControls(mode: String) {
@@ -423,8 +608,14 @@ class MainActivity : Activity() {
         navigate("settings")
     }
     private fun editModel(old: String?) {
-        val field = EditText(this).apply { hint = tr("ID модели","Model ID"); setSingleLine(); setText(old.orEmpty()) }
-        AlertDialog.Builder(this).setView(field)
+        val field = EditText(this).apply {
+            minHeight = dp(56)
+            setPadding(dp(24),dp(12),dp(24),dp(12))
+            hint = tr("ID модели","Model ID")
+            setSingleLine()
+            setText(old.orEmpty())
+        }
+        AlertDialog.Builder(this).setTitle(tr("Модель","Model")).setView(field)
             .setPositiveButton(tr("Сохранить","Save")) { _,_ ->
                 runCatching { models.change(old,field.text.toString()) }
                     .onSuccess { store(it); changed() }
