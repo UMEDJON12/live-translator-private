@@ -167,7 +167,9 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
     private var lastUnderruns = 0
     private var checkAt = 0L
     private var peakMs = 0L
-    private var focusResult = -1
+    private val outputGate = OutputVoiceGate()
+    private var voiceActive = false
+    private var retryFocusAt = 0L
 
     private fun peak() {
         if (peakMs > 0) Diagnostics.log(Event.PEAK,"peakMs=$peakMs")
@@ -211,7 +213,7 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
         if (held) runCatching { manager.abandonAudioFocusRequest(focus) }
             .onSuccess { Diagnostics.log(Event.FOCUS,"abandonAudioFocusRequest=$it") }
             .onFailure { Diagnostics.log(Event.AUDIO,"abandonAudioFocusRequest",it) }
-        focusResult = -1
+        retryFocusAt = 0L
         held = false
     }
 
@@ -219,8 +221,19 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
         val now = SystemClock.elapsedRealtime()
         val volume = c.volume
         val duck = volume > 0 && c.prefs.getBoolean("duck",true)
-        if (!duck && held) releaseFocus()
         val played = if (playing) player.playbackHeadPosition.toLong() and 0xffffffffL else 0L
+        val active = outputGate.active(played,now,duck)
+        if (active != voiceActive) {
+            voiceActive = active
+            Diagnostics.log(Event.OUTPUT_GATE,"active=$active enabled=$duck")
+            if (!active) releaseFocus()
+        }
+        if (active && !held && now >= retryFocusAt) {
+            val result = manager.requestAudioFocus(focus)
+            Diagnostics.log(Event.FOCUS,"requestAudioFocus=$result")
+            held = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            retryFocusAt = now + 250
+        }
         val inTrack = (written - played).coerceAtLeast(0)
         val unwritten = pending?.let { (it.size-offset)/2 } ?: 0
         val backlogMs = (inTrack + unwritten + stream.queuedFrames) / 24
@@ -246,6 +259,7 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
             playing = false
             written = 0
             progress = PlaybackProgress()
+            outputGate.flushed(keepGrace = true)
             stream.drained()
             emptySince = now
             if (waiting()) {
@@ -254,7 +268,6 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
             }
             peak()
         }
-        if (held && emptySince >= 0 && now-emptySince >= 500) releaseFocus()
         speed.update(now,backlogMs,c.speechSpeed,c.autoSpeed)
         if (pending == null) {
             val buffered = if (playing) speed.bufferedMs(inTrack) else null
@@ -280,23 +293,18 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
                 // This callback only posts to main. Never take the Session lock here.
                 drained?.invoke()
                 drained = null
-                return 500
+                return if (voiceActive) 25 else 500
             }
-            return if (held || speed.applied != 1f) 50 else 500
+            return if (voiceActive || speed.applied != 1f) 25 else 500
         }
         if (part.isEmpty()) { pending = null; return 0 }
         if (emptySince >= 0) Diagnostics.log(Event.REFILL,"gapMs=${now-emptySince} backlogMs=$backlogMs")
         emptySince = -1
-        if (duck && !held) {
-            val result = manager.requestAudioFocus(focus)
-            if (focusResult != result) Diagnostics.log(Event.FOCUS,"requestAudioFocus=$result")
-            focusResult = result
-            held = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        }
         val count = player.write(part,offset,part.size-offset,AudioTrack.WRITE_NON_BLOCKING)
         if (count < 0) Diagnostics.log(Event.AUDIO,"write=$count")
         check(count >= 0)
         if (count == 0) return 5
+        outputGate.written(part,offset,count,volume)
         if (!playing) { player.play(); playing = true }
         written += count/2
         offset += count
@@ -334,6 +342,9 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
         progress = PlaybackProgress()
         peak()
         jitter.end()
+        outputGate.flushed(keepGrace = false)
+        if (voiceActive) Diagnostics.log(Event.OUTPUT_GATE,"active=false reset=true")
+        voiceActive = false
         stream = Playout(jitter)
         pending = null
         offset = 0

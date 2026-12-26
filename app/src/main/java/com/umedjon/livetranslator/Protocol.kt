@@ -42,8 +42,8 @@ object GoogleLive {
     }
 
     class HttpError(val code: Int) : Exception()
-    fun voices(key: String): List<String> {
-        val result = sortedSetOf<String>()
+    internal fun voices(key: String): List<Voice> {
+        val result = mutableMapOf<String,Voice>()
         var next = ""
         val seen = mutableSetOf<String>()
         do {
@@ -55,18 +55,32 @@ object GoogleLive {
                 if (!it.isSuccessful) throw HttpError(it.code)
                 JSONObject(it.body!!.string())
             }
-            val voices = page.optJSONArray("voices") ?: JSONArray()
-            for (i in 0 until voices.length()) {
-                val v = voices.getJSONObject(i)
-                if (v.optString("type","prebuilt").equals("prebuilt",true)) {
-                    val id = v.optString("id",v.optString("name")).substringAfterLast('/')
-                    if (id.isNotBlank()) result.add(id)
-                }
-            }
+            Voice.parse(page.optJSONArray("voices")).forEach { result[it.id] = it }
             next = page.optString("next_page_token",page.optString("nextPageToken"))
         } while (next.isNotBlank() && next != "null")
         check(result.isNotEmpty())
-        return result.toList()
+        return result.values.sortedBy { it.name.lowercase() }
+    }
+}
+
+// Two second-order Butterworth sections at 16 kHz. Only the detector
+// uses the 300–3400 Hz band. Gemini receives unmodified input samples.
+private class SpeechBand {
+    private var high1 = 0.0
+    private var high2 = 0.0
+    private var low1 = 0.0
+    private var low2 = 0.0
+
+    fun filter(sample: Int): Double {
+        val x = 0.9200661584*sample
+        val high = x + high1
+        high1 = -2*x + 1.8337326589*high + high2
+        high2 = x - 0.8465319748*high
+        val y = 0.2271179639*high
+        val low = y + low1
+        low1 = 2*y + 0.2766646145*low + low2
+        low2 = y - 0.1851364703*low
+        return low
     }
 }
 
@@ -77,6 +91,7 @@ class VoiceGate(private val preRoll: ((ByteArray)->Unit)? = null) {
     private var speaking = false
     private var quiet = 0
     private var floor = 12.0
+    private val band = SpeechBand()
     private var heardSpeech = false
     private val resetFrames = 24 // 2.4 seconds of digital silence
     private var silence = 0
@@ -84,17 +99,31 @@ class VoiceGate(private val preRoll: ((ByteArray)->Unit)? = null) {
 
     fun accept(frame: ByteArray, onRestart: () -> Unit = {}, send: (ByteArray?) -> Unit): Boolean {
         var peak = 0.0
+        var rawPower = 0.0
         var power = 0.0
+        var sound = false
+        var sustained = 0.0
         for (i in frame.indices step 2) {
             val sample = (frame[i].toInt() and 255) or (frame[i+1].toInt() shl 8)
-            power += sample.toDouble()*sample
-            if (i % 320 == 318) { peak = maxOf(peak,sqrt(power/160)); power = 0.0 }
+            if (sample != 0) sound = true
+            rawPower += sample.toDouble()*sample
+            val filtered = band.filter(sample)
+            power += filtered*filtered
+            if (i % 320 == 318) {
+                // Discard bass-dominated windows. Require energy in multiple
+                // windows to avoid opening a 1.2 s tail on a single impact.
+                val level = if (rawPower > 0 && power >= rawPower*0.055) sqrt(power/160) else 0.0
+                sustained = maxOf(sustained,minOf(peak,level))
+                peak = maxOf(peak,level)
+                power = 0.0
+                rawPower = 0.0
+            }
         }
         // Only digital silence indicates a stopped source. Keep a soft onset after the gap.
-        silence = if (peak == 0.0) minOf(resetFrames,silence+1) else 0
+        silence = if (!sound) minOf(resetFrames,silence+1) else 0
         if (heardSpeech && silence == resetFrames) restart = true
-        if (peak < maxOf(45.0, floor*3)) floor = floor*0.9 + peak*0.1
-        if (peak >= maxOf(38.0, minOf(140.0,floor*2.6))) {
+        if (sustained < maxOf(45.0, floor*3)) floor = floor*0.9 + sustained*0.1
+        if (sound && sustained >= maxOf(38.0, minOf(140.0,floor*2.6))) {
             if (restart) onRestart()
             if (!speaking) {
                 Diagnostics.log(Event.GATE,"peak=${peak.toInt()} floor=${floor.toInt()} threshold=${maxOf(38.0,minOf(140.0,floor*2.6)).toInt()}")
@@ -119,7 +148,7 @@ class VoiceGate(private val preRoll: ((ByteArray)->Unit)? = null) {
             if (lead.size == 2) lead.removeFirst()
             lead.addLast(frame)
         }
-        return peak > 0
+        return sound
     }
 }
 

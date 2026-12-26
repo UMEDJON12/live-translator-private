@@ -36,7 +36,7 @@ class LiveTest {
         GoogleLive.audio(packet) { list.add(it) }
         assertArrayEquals(byteArrayOf(1,2),list.single())
     }
-    private val speech = ByteArray(3200) { if (it%2==0) 0 else 3 }
+    private val speech = tone(900,1000)
     private val silence = ByteArray(3200)
     private val soft = ByteArray(3200) { if (it%2==0) 7 else 0 }
 

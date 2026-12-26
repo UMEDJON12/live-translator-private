@@ -45,7 +45,8 @@ with ZipFile(apk) as z:
     assert b"FirebaseMessagingService" not in dex
     assert b"com.google.firebase.MESSAGING_EVENT" not in Path(sys.argv[2]).with_name("manifest.xml").read_bytes()
     for token in [b'MainActivity;',b'StartActivity;',b'LiveService;',b'audioStreamEnd',b'UpdateDownloadService;',b'AudioPlaybackCaptureConfiguration',b'excludeUid',
-                  b'setPlaybackParams',b'setPitch',b'setSpeed',b'speechSpeed',b'autoSpeed',
+                  b'gemini-3.8-flash-lite-tts',b'gemini-2.5-flash-tts',b'generateContent',b'display_name',
+                  b'OutputVoiceGate',b'requestAudioFocus',b'abandonAudioFocusRequest',b'setPlaybackParams',b'setPitch',b'setSpeed',b'speechSpeed',b'autoSpeed',
                   b'registerDefaultNetworkCallback',b'unregisterNetworkCallback',b'getActivePlaybackConfigurations',b'getUnderrunCount',b'setDefaultUncaughtExceptionHandler',b'android.intent.action.CREATE_DOCUMENT',
                   b'android.intent.action.SEND',b'TTFA',b'updates/stable.json',b'Content-Range',b'Download/Live Translator',b'setAllowedCapturePolicy',b'gemini-4-live-translate',b'translationConfig',b'BidiGenerateContent']:
         assert token in dex, token

@@ -10,6 +10,7 @@ internal class JitterBuffer {
     private var last = -1L
     private var lastGap = -1L
     private var stableMs = 0L
+    private var longestGap = 0L
     private var lastStarved = -1L
 
     fun packet(now: Long) {
@@ -20,12 +21,22 @@ internal class JitterBuffer {
             if (lastGap >= 0 && now-lastGap <= 5000) {
                 raise("packetGap",gap)
                 lastGap = -1
-            } else lastGap = now
-        } else if (targetMs > 450) {
+            } else {
+                lastGap = now
+                if (targetMs < 450) change(450,"packetGap",gap)
+            }
+        } else if (gap >= 280 && targetMs <= 450) {
+            stableMs = 0
+            if (targetMs < 450) change(450,"packetGap",gap)
+        } else {
+            longestGap = maxOf(longestGap,gap)
             stableMs += gap
             if (stableMs >= 15000) {
                 stableMs = 0
-                change(maxOf(450,targetMs-100),"stable",gap)
+                // Leave a margin above the longest recent packet interval.
+                val floor = if (longestGap <= 220) 250 else 300
+                longestGap = 0
+                change(maxOf(floor,targetMs-100),"stable",gap)
             }
         }
     }
@@ -40,7 +51,7 @@ internal class JitterBuffer {
         raise("underrun",0)
     }
 
-    private fun raise(reason: String, gap: Long) = change(minOf(850,targetMs+200),reason,gap)
+    private fun raise(reason: String, gap: Long) = change(minOf(850,maxOf(450,targetMs)+200),reason,gap)
 
     private fun change(value: Int, reason: String, gap: Long) {
         if (targetMs == value) return
@@ -96,7 +107,7 @@ class Playout internal constructor(private val jitter: JitterBuffer = JitterBuff
             val target = jitter.targetMs
             // A lone short packet cannot wait for an adaptive target indefinitely.
             val deadline = if (queue.size == 1) 600 else maxOf(600,target+50)
-            if ((queue.size < 2 || queued < target*48*speed) &&
+            if (((target >= 450 && queue.size < 2) || queued < target*48*speed) &&
                 wait < deadline && queue.none { it.isEmpty() }) return null
             Diagnostics.log(Event.JITTER,"waitMs=$wait queuedMs=${queuedFrames/24} targetMs=$target speed=$speed")
             started = true

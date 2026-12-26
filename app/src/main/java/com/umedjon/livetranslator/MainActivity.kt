@@ -14,7 +14,9 @@ import android.provider.Settings
 import android.text.*
 import android.view.*
 import android.widget.*
+import java.io.File
 import java.util.Locale
+import org.json.JSONArray
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
@@ -29,6 +31,8 @@ class MainActivity : Activity() {
     private var updateRender: (() -> Unit)? = null
     private var pendingOverlay = ""
     private var checking = false
+    private var voiceDialog: VoiceDialog? = null
+    private var catalog: List<Voice>? = null
     private val updateUi by lazy { UpdateDialogs(this) }
     private val back by lazy {
         if (Build.VERSION.SDK_INT >= 33) android.window.OnBackInvokedCallback { navigateBack() } else null
@@ -98,10 +102,12 @@ class MainActivity : Activity() {
         super.onPause()
     }
     override fun onStop() {
+        voiceDialog?.stop()
         Updates.visit.leave(isChangingConfigurations)
         super.onStop()
     }
     override fun onDestroy() {
+        voiceDialog?.dismiss()
         updateUi.destroy()
         super.onDestroy()
     }
@@ -283,8 +289,8 @@ class MainActivity : Activity() {
             symbol(R.drawable.ic_sliders,colors.accent)
         }
         column = body
-        line(tr("В Gemini отправляется только медиазвук. Микрофон и изображение экрана не используются.",
-            "Only media audio goes to Gemini. The microphone and screen image are never used."),14)
+        line(tr("При переводе в Gemini отправляется только медиазвук. Микрофон и изображение экрана не используются.",
+            "During translation, only media audio goes to Gemini. The microphone and screen image are never used."),14)
         render()
     }
     private fun render() {
@@ -390,7 +396,7 @@ class MainActivity : Activity() {
 
     private fun updateChoices() {
         targetButton.choice(tr("Язык перевода","Target language"),languageName(target),R.drawable.ic_language)
-        voiceButton.choice(tr("Голос","Voice"),voiceId.ifEmpty { autoVoice },R.drawable.wave)
+        voiceButton.choice(tr("Голос","Voice"),if (voiceId.isEmpty()) autoVoice else value("voiceName",voiceId),R.drawable.wave)
         modelButton.choice(tr("Модель","Model"),modelId,R.drawable.ic_model)
     }
 
@@ -470,35 +476,60 @@ class MainActivity : Activity() {
             WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN)
     }
     private fun chooseVoice() {
-        val cache = value("voices")
-        if (cache.isEmpty()) { loadVoices(true); return }
-        val all = listOf("")+cache.split("\n")
-        search(tr("Голос перевода","Translation voice"),all.map { it.ifEmpty { autoVoice } },all.indexOf(voiceId)) {
-            save("voice",all[it]); changed()
-        }
+        val voices = catalog ?: return loadVoices(true)
+        voiceDialog?.dismiss()
+        voiceDialog = VoiceDialog(this,voices) { item ->
+            prefs.edit().putString("voice",item.id).putString("voiceName",item.name).apply()
+            changed()
+        }.also { it.show() }
     }
+
     private fun loadVoices(open: Boolean) {
         if (checking) return
-        val key = Vault.read(this)
-        if (key.isEmpty()) { message(describe(State.KEY)); return }
         checking = true
-        message(tr("Загрузка голосов…","Loading voices…"))
-        thread {
-            val result = runCatching { GoogleLive.voices(key) }
+        val file = File(filesDir,"prebuilt-voices.json")
+        val legacy = value("voices")
+        if (!open || !file.exists()) message(tr("Загрузка голосов…","Loading voices…"))
+        thread(name="VoiceCatalog") {
+            val result = runCatching {
+                if (open && file.exists()) {
+                    val cached = runCatching { Voice.parse(JSONArray(file.readText())) }.getOrNull()
+                    if (!cached.isNullOrEmpty()) return@runCatching cached
+                }
+                val key = Vault.read(this)
+                if (key.isEmpty()) throw GoogleLive.HttpError(401)
+                val voices = GoogleLive.voices(key)
+                runCatching {
+                    val temp = File.createTempFile("voices",".tmp",filesDir)
+                    try {
+                        temp.writeText(Voice.encode(voices))
+                        check(temp.renameTo(file))
+                        prefs.edit().remove("voices").apply()
+                    } finally { temp.delete() }
+                }.onFailure { Diagnostics.log(Event.API,"voices cache write") }
+                voices
+            }
             runOnUiThread {
                 checking = false
                 if (isDestroyed || isFinishing) return@runOnUiThread
-                result.onSuccess {
-                    save("voices",it.joinToString("\n"))
-                    if (open) chooseVoice() else message(tr("Голосов загружено","Voices loaded")+" · "+it.size)
+                result.onSuccess { voices ->
+                    catalog = voices
+                    voices.firstOrNull { it.id == voiceId }?.let { save("voiceName",it.name) }
+                    if (page == "home" || page == "settings") updateChoices()
+                    if (open) chooseVoice() else message(tr("Голосов загружено","Voices loaded")+" · "+voices.size)
                 }.onFailure {
                     val code = (it as? GoogleLive.HttpError)?.code
                     Diagnostics.log(Event.API,"voices HTTP=$code",it)
                     message(when (code) {
                         400,401,403 -> describe(State.KEY)
-                        429 -> describe(State.QUOTA)
+                        429 -> tr("Лимит запросов исчерпан. Повторите позже.","Rate limit reached. Try again later.")
                         else -> tr("Не удалось загрузить голоса. Проверьте сеть","Cannot load voices. Check your network")
                     })
+                    if (open && legacy.isNotBlank()) {
+                        catalog = legacy.lines().filter { id -> id.isNotBlank() }.map { id -> Voice(id) }
+                        chooseVoice()
+                        catalog = null
+                    }
                 }
             }
         }
