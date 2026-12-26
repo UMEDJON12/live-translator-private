@@ -4,29 +4,17 @@ import android.app.*
 import android.app.job.*
 import android.content.*
 import android.content.pm.PackageInstaller
-import android.content.pm.PackageManager
-import android.content.pm.ServiceInfo
 import android.os.*
-import com.android.apksig.ApkVerifier
 import okhttp3.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import org.json.JSONObject
 import java.io.File
-import java.security.MessageDigest
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
-const val REPO = "https://github.com/UMEDJON12/live-translator-updates/releases/"
-data class Update(val name: String, val code: Long, val url: String, val hash: String, val notes: String)
-
-fun trusted(url: HttpUrl, redirect: Boolean = false): Boolean {
-    if (!url.isHttps || url.port != 443 || url.username.isNotEmpty() || url.password.isNotEmpty()) return false
-    if (redirect && url.host in setOf("release-assets.githubusercontent.com","objects.githubusercontent.com")) return true
-    return url.toString().startsWith(REPO+"download/") || url.toString() == REPO+"latest/download/update.json"
-}
+enum class UpdateWindow { NONE, CHECK, OFFER, DOWNLOAD, SAVED, RETRY, MESSAGE }
 
 object Updates {
-    private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).build()
+    private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+        .readTimeout(25,java.util.concurrent.TimeUnit.SECONDS).build()
     private val main = Handler(Looper.getMainLooper())
     var render: (() -> Unit)? = null
     var active: UpdateDownloadService? = null
@@ -34,13 +22,29 @@ object Updates {
     var status = ""
     var busy = false
     var foreground = false
+    var window = UpdateWindow.NONE
+    var background = false
+    var percent = -1
+    var phase = ""
+    private var checking = false
+    @Volatile private var serial = 0
+    @Volatile private var checkCall: Call? = null
+    private var initialized = false
+    private var offered = 0L
 
+    fun display(next: UpdateWindow) {
+        window = next
+        if (active == null && next != UpdateWindow.DOWNLOAD) background = false
+        render?.invoke()
+    }
     fun show(text: String) { status = text; render?.invoke() }
-    fun fetch(url: String, call: (Call)->Unit = {}): Response {
+    fun fetch(url: String, offset: Long = 0L, call: (Call)->Unit = {}): Response {
         var next = url.toHttpUrl()
         repeat(6) { index ->
             require(trusted(next,index>0))
-            val task = http.newCall(Request.Builder().url(next).build())
+            val request = Request.Builder().url(next).header("Accept-Encoding","identity")
+            if (offset > 0) request.header("Range","bytes=$offset-")
+            val task = http.newCall(request.build())
             call(task)
             val response = task.execute()
             if (!response.isRedirect) return response
@@ -48,152 +52,163 @@ object Updates {
         }
         error("Redirect limit")
     }
+    fun channels(c: Context) {
+        fun channel(id: String, label: String, importance: Int) =
+            c.notifications.createNotificationChannel(NotificationChannel(id,label,importance))
+        channel("transfer",c.tr("Загрузка обновлений","Update downloads"),NotificationManager.IMPORTANCE_LOW)
+        channel("updates",c.tr("Результат загрузки","Download result"),NotificationManager.IMPORTANCE_DEFAULT)
+        channel("releases",c.tr("Новые версии","New releases"),NotificationManager.IMPORTANCE_DEFAULT)
+    }
+    fun allowed(c: Context, channel: String) = c.notifications.areNotificationsEnabled() &&
+        c.notifications.getNotificationChannel(channel)?.importance != NotificationManager.IMPORTANCE_NONE
+
     fun schedule(c: Context) {
+        if (!initialized) {
+            initialized = true
+            channels(c)
+            available = c.readUpdate(c.value("latestRelease"))
+            if (c.savedUpdate == null) c.prefs.edit().remove("savedRelease").remove("savedUri").remove("savedLength").apply()
+        }
         val jobs = c.getSystemService(JobScheduler::class.java)!!
         if (jobs.getPendingJob(173) == null) jobs.schedule(JobInfo.Builder(173,ComponentName(c,UpdateJob::class.java))
             .setPeriodic(6*3600000L).build())
-        if (c.prefs.getBoolean("auto",true) && due(c)) check(c,true)
+        if ((c.prefs.getBoolean("auto",true) || c.prefs.getBoolean("alerts",false)) && due(c)) check(c,true)
+    }
+
+    fun offer(c: Context) {
+        val item = available ?: return
+        if (foreground && !busy && active == null && window == UpdateWindow.NONE &&
+            (c.prefs.getBoolean("auto",true) || c.prefs.getBoolean("frequent",false)) && offered < item.code) {
+            offered = item.code
+            display(UpdateWindow.OFFER)
+        }
+    }
+    fun fromNotice(c: Context) {
+        background = false
+        when {
+            active != null -> display(UpdateWindow.DOWNLOAD)
+            window == UpdateWindow.RETRY -> display(UpdateWindow.RETRY)
+            c.savedUpdate != null && (available == null || c.savedUpdate?.hash == available?.hash) -> display(UpdateWindow.SAVED)
+            available != null -> display(UpdateWindow.OFFER)
+            else -> check(c)
+        }
     }
     fun due(c: Context) = System.currentTimeMillis()-c.prefs.getLong("lastCheck",0L)>=86400000L
+    fun cancelCheck() {
+        if (!checking) return
+        serial++
+        checkCall?.cancel()
+        checking = false
+        busy = false
+        status = ""
+        display(UpdateWindow.NONE)
+    }
     fun check(context: Context, quiet: Boolean = false, done: ()->Unit = {}) {
-        if (busy || active != null) { done(); return }
+        if (busy || active != null || (quiet && window != UpdateWindow.NONE)) {
+            if (!quiet && checking) display(UpdateWindow.CHECK)
+            done()
+            return
+        }
         val c = context.applicationContext
+        val id = ++serial
+        checking = true
         busy = true
-        if (!quiet) show(c.tr("Проверка…","Checking…"))
-        thread {
+        if (!quiet) display(UpdateWindow.CHECK)
+        thread(name="ReleaseCheck") {
             val result = runCatching {
-                fetch(REPO+"latest/download/update.json").use { r ->
+                fetch(CHANNEL_FILE) { check(id == serial); checkCall = it }.use { r ->
                     if (r.code == 404) return@use null
                     require(r.isSuccessful)
                     val source = r.body!!.source()
                     require(!source.request(131073))
-                    val obj = JSONObject(source.readUtf8())
-                    val code = obj.getLong("versionCode")
-                    require(obj.getString("packageName")==c.packageName)
-                    if (code <= BuildConfig.VERSION_CODE.toLong()) return@use null
-                    val url = obj.getString("apkUrl")
-                    require(trusted(url.toHttpUrl()) && url.endsWith(".apk"))
-                    val notes = obj.optJSONObject("changelogs")?.optString(if (c.ru) "ru" else "en")
-                    Update(obj.getString("versionName"),code,url,obj.getString("sha256").lowercase(),
-                        notes?.takeIf { it.isNotBlank() } ?: obj.getString("changelog"))
+                    Update.parse(source.readUtf8(),c.packageName,BuildConfig.VERSION_CODE.toLong(),Build.VERSION.SDK_INT)
                 }
             }
             main.post {
+                if (id != serial) { done(); return@post }
+                checkCall = null
+                checking = false
                 busy = false
+                val manual = window == UpdateWindow.CHECK
                 result.onSuccess { item ->
-                    c.prefs.edit().putLong("lastCheck",System.currentTimeMillis()).apply()
+                    c.prefs.edit().putLong("lastCheck",System.currentTimeMillis())
+                        .putString("latestRelease",item?.json.orEmpty()).apply()
                     available = item
-                    show(if (item == null) c.tr("Нет опубликованных обновлений","No published updates")
-                        else c.tr("Доступно обновление","Update available"))
-                }.onFailure { if (!quiet) show(c.tr("Ошибка проверки обновлений","Update check failed")) }
+                    status = if (item == null) c.tr("Нет опубликованных обновлений","No published updates")
+                        else c.tr("Доступна версия","New version")+" "+item.name
+                    if (item != null && !manual) announce(c,item)
+                    if (manual) {
+                        offered = item?.code ?: 0L
+                        window = if (item == null) UpdateWindow.MESSAGE else UpdateWindow.OFFER
+                    } else offer(c)
+                }.onFailure {
+                    if (manual) {
+                        status = c.tr("Не удалось проверить обновления. Проверьте подключение к интернету.",
+                            "Update check failed. Check your connection.")
+                        window = UpdateWindow.MESSAGE
+                    }
+                }
                 render?.invoke()
                 done()
             }
         }
     }
+
+    private fun announce(c: Context, item: Update) {
+        if (!c.prefs.getBoolean("alerts",false) || c.prefs.getLong("notified",0)>=item.code) return
+        channels(c)
+        if (!allowed(c,"releases")) return
+        val notice = Notification.Builder(c,"releases").setSmallIcon(R.drawable.wave)
+            .setContentTitle(c.titleLive+" "+item.name)
+            .setContentText(c.tr("Доступно обновление. Посмотреть изменения","Update available. View changes"))
+            .setContentIntent(c.openIntent(UPDATES)).setAutoCancel(true).build()
+        c.notifications.notify(40,notice)
+        c.prefs.edit().putLong("notified",item.code).apply()
+    }
+
     fun download(c: Context) {
-        if (available != null && active == null && !busy) c.startForegroundService(Intent(c,UpdateDownloadService::class.java))
-    }
-}
-
-class UpdateJob : JobService() {
-    override fun onStartJob(params: JobParameters): Boolean {
-        if (!prefs.getBoolean("auto",true) || !Updates.due(this) || Updates.busy || Updates.active != null) return false
-        Updates.check(this,true) { jobFinished(params,false) }
-        return true
-    }
-    override fun onStopJob(params: JobParameters) = false
-}
-
-class UpdateDownloadService : Service() {
-    private val cancelled = AtomicBoolean()
-    private val main = Handler(Looper.getMainLooper())
-    @Volatile private var task: Call? = null
-    override fun onBind(intent: Intent?) = null
-    fun cancel() { cancelled.set(true); task?.cancel() }
-    private fun notice(text: String, percent: Int): Notification {
-        val cancel = PendingIntent.getService(this,0,Intent(this,javaClass).setAction("cancel"),IMMUTABLE)
-        return Notification.Builder(this,"updates").setContentTitle(titleLive).setSmallIcon(R.drawable.wave)
-            .setContentIntent(openIntent(UPDATES)).setOnlyAlertOnce(true).setContentText(text)
-            .setProgress(100,percent.coerceAtLeast(0),percent<0).setOngoing(true)
-            .addAction(R.drawable.wave,tr("Отмена","Cancel"),cancel).build()
-    }
-    private fun progress(text: String, percent: Int = -1) {
-        main.post {
-            if (Updates.active === this) {
-                Updates.show(text)
-                notifications.notify(38,notice(text,percent))
-            }
+        if (available == null || active != null || busy) return
+        background = false
+        busy = true
+        percent = -1
+        phase = c.tr("Подключение к серверу…","Connecting…")
+        status = phase
+        display(UpdateWindow.DOWNLOAD)
+        runCatching { c.startForegroundService(Intent(c,UpdateDownloadService::class.java)) }.onFailure {
+            busy = false
+            status = c.tr("Не удалось запустить загрузку","Could not start download")
+            display(UpdateWindow.RETRY)
         }
     }
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == "cancel") {
-            cancel()
-            if (Updates.active == null) stopSelf()
-            return START_NOT_STICKY
-        }
-        if (Updates.active != null) return START_NOT_STICKY
-        notifications.createNotificationChannel(NotificationChannel("updates",tr("Обновления","Updates"),NotificationManager.IMPORTANCE_DEFAULT))
-        val label = tr("Загрузка","Downloading")
-        startForeground(38,notice(label,-1),ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        val info = Updates.available ?: run { stopSelf(); return START_NOT_STICKY }
-        Updates.active = this
-        Updates.show(label)
-        thread {
-            val file = File(cacheDir,"upgrade.apk")
+
+    fun install(context: Context) {
+        if (busy || active != null) return
+        val c = context.applicationContext
+        val info = c.savedUpdate ?: return
+        busy = true
+        status = c.tr("Проверка сохранённого APK…","Verifying saved APK…")
+        display(UpdateWindow.NONE)
+        thread(name="VerifiedInstall") {
             val result = runCatching {
-                val digest = MessageDigest.getInstance("SHA-256")
-                Updates.fetch(info.url) { task = it; check(!cancelled.get()) }.use { r ->
-                    require(r.isSuccessful)
-                    val total = r.body!!.contentLength()
-                    val stream = r.body!!.byteStream()
-                    file.outputStream().use { out ->
-                        val buffer = ByteArray(32768)
-                        var length = 0L
-                        var stage = 25
-                        while (true) {
-                            check(!cancelled.get())
-                            val n = stream.read(buffer)
-                            if (n<0) break
-                            length += n
-                            require(length<=128L*1024*1024)
-                            digest.update(buffer,0,n)
-                            out.write(buffer,0,n)
-                            if (total>0 && stage<=100 && length*100/total>=stage) {
-                                progress("$label · $stage%",stage)
-                                stage += 25
-                            }
-                        }
-                    }
-                }
-                progress(tr("Проверка подписи и файла","Verifying file and signature"))
-                require(digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) } == info.hash)
-                val archive = packageManager.getPackageArchiveInfo(file.path,0)!!
-                require(archive.packageName==packageName && archive.longVersionCode == info.code)
-                val installed = packageManager.getPackageInfo(packageName,PackageManager.GET_SIGNING_CERTIFICATES)
-                val signed = ApkVerifier.Builder(file).setMinCheckedPlatformVersion(29)
-                    .setMaxCheckedPlatformVersion(Build.VERSION.SDK_INT).build().verify()
-                require(signed.isVerified && signed.signerCertificates.single().encoded.contentEquals(
-                    installed.signingInfo!!.apkContentsSigners.single().toByteArray()))
-                check(!cancelled.get())
-                install(file)
+                val file = UpdateFiles.snapshot(c,info)
+                try { c.commitInstall(file) } finally { file.delete() }
             }
-            file.delete()
             main.post {
-                Updates.active = null
-                Updates.show(when {
-                    cancelled.get() -> tr("Загрузка отменена","Download cancelled")
-                    result.isSuccess -> tr("Подтвердите установку Android","Confirm installation in Android")
-                    else -> tr("Не удалось загрузить или проверить APK","Could not download or verify APK")
-                })
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                busy = false
+                if (result.isSuccess) {
+                    c.notifications.cancel(41)
+                    show(c.tr("Подтвердите установку Android","Confirm installation in Android"))
+                } else {
+                    c.prefs.edit().remove("savedRelease").remove("savedUri").remove("savedLength").apply()
+                    if (available == null) available = info
+                    status = c.tr("APK удалён, повреждён или недоступен для установки. Скачайте его повторно.",
+                        "APK missing, damaged or unavailable. Download it again.")
+                    display(UpdateWindow.RETRY)
+                }
             }
         }
-        return START_NOT_STICKY
     }
-
-    private fun install(file: File) {
+    private fun Context.commitInstall(file: File) {
         val pi = packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
         params.setAppPackageName(packageName)
@@ -204,7 +219,6 @@ class UpdateDownloadService : Service() {
                     file.inputStream().use { it.copyTo(output) }
                     session.fsync(output)
                 }
-                check(!cancelled.get())
                 val mutable = if (Build.VERSION.SDK_INT>=31) PendingIntent.FLAG_MUTABLE else 0
                 val callback = PendingIntent.getBroadcast(this,id,Intent(this,InstallReceiver::class.java),
                     mutable or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -212,9 +226,15 @@ class UpdateDownloadService : Service() {
             }
         } catch (e: Exception) { pi.abandonSession(id); throw e }
     }
-    override fun onDestroy() { cancel(); if (Updates.active === this) Updates.active = null; super.onDestroy() }
 }
-
+class UpdateJob : JobService() {
+    override fun onStartJob(params: JobParameters): Boolean {
+        if ((!prefs.getBoolean("auto",true) && !prefs.getBoolean("alerts",false)) || !Updates.due(this) || Updates.busy || Updates.active != null) return false
+        Updates.check(this,true) { jobFinished(params,false) }
+        return true
+    }
+    override fun onStopJob(params: JobParameters) = false
+}
 class InstallReceiver : BroadcastReceiver() {
     override fun onReceive(c: Context, intent: Intent) {
         when (intent.getIntExtra(PackageInstaller.EXTRA_STATUS,-1)) {

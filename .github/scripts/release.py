@@ -31,11 +31,11 @@ assert Path('app/build/outputs/mapping/release/mapping.txt').stat().st_size > 0
 with ZipFile(apk) as z:
     dex = b''.join(z.read(n) for n in z.namelist() if re.fullmatch(r'classes\d*.dex',n))
     for token in [b'MainActivity;',b'LiveService;',b'UpdateDownloadService;',b'AudioPlaybackCaptureConfiguration',b'excludeUid',
-                  b'setAllowedCapturePolicy',b'gemini-4-live-translate',b'translationConfig',b'BidiGenerateContent']:
+                  b'Content-Range',b'Download/Live Translator',b'setAllowedCapturePolicy',b'gemini-4-live-translate',b'translationConfig',b'BidiGenerateContent']:
         assert token in dex, token
     assert not any(n.endswith(('.p12','.jks','.session','.env')) for n in z.namelist())
 notes=json.loads(Path('changelog.json').read_text())
-meta=dict(versionName=name,versionCode=int(code),packageName=pkg,minSdk=29,
+meta=dict(versionName=name,versionCode=int(code),packageName=pkg,minSdk=29,size=apk.stat().st_size,
           apkUrl=f'https://github.com/UMEDJON12/live-translator-updates/releases/download/v{name}/{apk.name}',
           sha256=hashlib.sha256(apk.read_bytes()).hexdigest(),certificateSha256=fingerprint,
           changelog=notes['ru'],changelogs=notes)

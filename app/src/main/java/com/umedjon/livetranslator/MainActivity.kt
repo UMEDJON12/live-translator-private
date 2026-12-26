@@ -29,6 +29,7 @@ class MainActivity : Activity() {
     private var updateRender: (() -> Unit)? = null
     private var pendingOverlay = ""
     private var checking = false
+    private val updateUi by lazy { UpdateDialogs(this) }
     private val green = 0xff006559.toInt()
     private val ink = 0xff112f31.toInt()
     private val back by lazy {
@@ -45,8 +46,8 @@ class MainActivity : Activity() {
         if (!prefs.contains("target")) save("target",target)
         pendingOverlay = state?.getString("overlay").orEmpty()
         navigate(state?.getString("page") ?: "home")
-        if (state == null) handle(intent)
         Updates.schedule(this)
+        if (state == null) handle(intent)
     }
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("page",page)
@@ -57,7 +58,10 @@ class MainActivity : Activity() {
     private fun handle(i: Intent) {
         when (i.action) {
             START -> { navigate("home"); if (!Control.running) start() }
-            UPDATES -> navigate("updates")
+            UPDATES -> {
+                navigate("updates")
+                Updates.fromNotice(this)
+            }
             "home" -> navigate("home")
         }
     }
@@ -65,13 +69,24 @@ class MainActivity : Activity() {
         super.onResume()
         Updates.foreground = true
         Control.render = { if (page == "home") render() }
-        Updates.render = { updateRender?.invoke() }
+        Updates.render = { updateRender?.invoke(); updateUi.refresh() }
         if (page == "home") render()
-        updateRender?.invoke()
+        updateUi.resume()
+        Updates.render?.invoke()
         Control.idle(this)
         Control.live?.refresh()
     }
-    override fun onPause() { Updates.foreground = false; Control.render = null; Updates.render = null; super.onPause() }
+    override fun onPause() {
+        Updates.foreground = false
+        Control.render = null
+        Updates.render = null
+        updateUi.pause()
+        super.onPause()
+    }
+    override fun onDestroy() {
+        updateUi.destroy()
+        super.onDestroy()
+    }
     override fun onBackPressed() = navigateBack()
     private fun navigateBack() {
         when (page) {
@@ -197,6 +212,7 @@ class MainActivity : Activity() {
     }
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code,permissions,results)
+        if (code == 5) updateUi.permissionsResult()
         if (code == 1) {
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) start()
             else Control.update(this,State.DENIED)
@@ -214,7 +230,8 @@ class MainActivity : Activity() {
                 else message(tr("Нет разрешения поверх окон","Overlay permission not granted"))
                 pendingOverlay = ""
             }
-            4 -> if (packageManager.canRequestPackageInstalls()) Updates.download(this)
+            4 -> if (packageManager.canRequestPackageInstalls()) Updates.install(this)
+                else message(tr("Установка не разрешена. APK сохранён.","Install permission denied. APK saved."))
         }
     }
 
@@ -447,23 +464,54 @@ class MainActivity : Activity() {
     }
 
     private fun updateScreen() {
-        line(tr("Установлено","Installed")+" · "+BuildConfig.VERSION_NAME)
+        line(tr("Установленная версия","Installed version")+" · "+BuildConfig.VERSION_NAME)
         val state = line("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
-        val changes = line("")
-        val check = button(tr("Проверить обновления","Check for updates")) { Updates.check(this) }
-        val download = button(tr("Скачать и установить","Download and install"),true) {
-            if (packageManager.canRequestPackageInstalls()) Updates.download(this)
-            else startActivityForResult(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:$packageName")),4)
+        val details = line("")
+        val check = button(tr("Проверить обновления","Check for updates"),true) { Updates.check(this) }
+        val action = button("") {
+            if (Updates.active != null) Updates.fromNotice(this)
+            else Updates.display(UpdateWindow.OFFER)
         }
         val cancel = button(tr("Отменить загрузку","Cancel download")) { Updates.active?.cancel() }
-        toggle(tr("Проверять автоматически раз в сутки","Check automatically once a day"),"auto",true)
+        val saved = button(tr("Установить скачанное обновление","Install downloaded update")) {
+            if (savedUpdate != null) Updates.display(UpdateWindow.SAVED)
+            else message(tr("Сохранённых обновлений для установки нет","No saved update to install"))
+        }
+        button(tr("Открыть папку обновлений","Open updates folder")) { UpdateFiles.open(this) }
+        line(tr("Проверенные APK остаются в папке","Verified APKs stay in")+" "+UPDATE_FOLDER)
+        line(tr("Автоматическая проверка","Automatic checks"),20,true)
+        toggle(tr("Проверять раз в сутки","Check daily"),"auto",true) {
+            if (prefs.getBoolean("auto",true)) Updates.schedule(this)
+        }
+        toggle(tr("Дополнительно проверять при входе и каждую минуту в приложении",
+            "Also check on entry and every minute while open"),"frequent") { updateUi.polling() }
+        toggle(tr("Уведомлять о новых версиях","Notify about new versions"),"alerts") {
+            if (prefs.getBoolean("alerts",false)) {
+                updateUi.ensureNotifications(false)
+                Updates.check(this,true)
+            } else notifications.cancel(40)
+            updateUi.alertsChanged()
+        }
+        val alertsStatus = line("")
+        button(tr("Разрешения уведомлений Android","Android notification permissions")) {
+            updateUi.notificationSettings()
+        }
         updateRender = {
-            state.update(Updates.status)
             val info = Updates.available
-            changes.update(info?.let { it.name+"\n"+it.notes }.orEmpty())
-            check.isEnabled = !Updates.busy && Updates.active == null
-            download.visibility = if (info != null && Updates.active == null) View.VISIBLE else View.GONE
-            cancel.visibility = if (Updates.active != null) View.VISIBLE else View.GONE
+            val current = Updates.active
+            val text = if (current == null) Updates.status else Updates.phase
+            state.update(text)
+            state.visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
+            details.update(info?.let { updateUi.description(it) }.orEmpty())
+            details.visibility = if (info == null || current != null) View.GONE else View.VISIBLE
+            check.isEnabled = !Updates.busy && current == null
+            action.update(if (current != null) tr("Показать ход загрузки","Show download progress")
+                else tr("Посмотреть обновление","View update"))
+            action.visibility = if (info != null || current != null) View.VISIBLE else View.GONE
+            action.isEnabled = !Updates.busy
+            cancel.visibility = if (current != null) View.VISIBLE else View.GONE
+            saved.isEnabled = !Updates.busy && current == null
+            alertsStatus.update(updateUi.alertsStatus())
         }
         updateRender?.invoke()
     }

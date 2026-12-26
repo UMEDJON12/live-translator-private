@@ -46,8 +46,16 @@ jobs:
           echo "APK=Live-Translator-$version.apk" >> "$GITHUB_ENV"
           echo "TAG=live-translator-$version-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
           echo "SOURCE_DIR=$RUNNER_TEMP/secure" >> "$GITHUB_ENV"
+      - name: Configure optional Android push client
+        env:
+          ANDROID_CONFIG: ${{ secrets.FIREBASE_ANDROID_JSON_B64 }}
+        run: python3 .github/scripts/firebase_config.py
       - name: Unit tests
-        run: ./gradlew --build-cache testDebugUnitTest
+        run: |
+          ./gradlew --build-cache testDebugUnitTest
+          if [[ ! -f app/src/push/res/values/firebase.xml ]]; then
+            ./gradlew --build-cache -PtestPushClient testDebugUnitTest
+          fi
       - name: Signed release with R8
         env:
           P12: ${{ secrets.SIGNING_P12_B64 }}
@@ -101,7 +109,7 @@ jobs:
           "$RUNNER_TEMP/tg/bin/python" -I .github/scripts/archive_telegram.py
       - name: Remove signing material
         if: always()
-        run: rm -rf "$RUNNER_TEMP/secure" "$RUNNER_TEMP/tg"
+        run: rm -rf "$RUNNER_TEMP/secure" "$RUNNER_TEMP/tg" app/src/push/res/values/firebase.xml
       - name: Draft only in updates repository
         if: inputs.create_public_draft
         env:
