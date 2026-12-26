@@ -139,7 +139,7 @@ class Session(private val c: Context, private val secret: String, private val st
         override fun onMessage(webSocket: WebSocket, text: String) = receive(webSocket,text)
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) = receive(webSocket,bytes.utf8())
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-            webSocket.close(code,null)
+            webSocket.close(1000,null)
             failed(webSocket,failureKind(code,reason))
         }
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
