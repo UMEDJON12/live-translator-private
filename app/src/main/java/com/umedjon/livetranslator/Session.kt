@@ -41,6 +41,7 @@ internal class LiveTurn {
     @Volatile var waiting = false
         private set
     private var endSent = false
+    val finishing get() = endSent && waiting
 
     fun input() { endSent = false; waiting = true }
     fun end(): Boolean {
@@ -62,11 +63,13 @@ class Session(private val c: Context, private val secret: String, private val st
     private val setup = GoogleLive.setup(c.modelId,c.target,c.prefs.getBoolean("echo",false),c.voiceId)
     private var current: WebSocket? = null
     @Volatile private var draining: WebSocket? = null
-    private data class Packet(val text: String, val preRoll: Boolean = false)
-    private val pending = ArrayDeque<Packet>()
+    private val pending = Uplink()
+    private val retry = Runnable { start() }
+    private val resumeSend = Runnable { synchronized(this) { flushPending() } }
     private class Metrics(val start: Long) {
         val turn = TurnTiming()
         var open = start
+        var opened = false
         var queueBucket = 0
     }
     private var metrics = Metrics(0)
@@ -82,11 +85,23 @@ class Session(private val c: Context, private val secret: String, private val st
     private fun queueSize(ws: WebSocket): Long {
         val size = ws.queueSize()
         val bucket = (size/16000).toInt()
-        if (bucket != metrics.queueBucket || size > 256000)
+        if (bucket != metrics.queueBucket)
             Diagnostics.log(Event.BACKLOG,"queueSize=$size")
         metrics.queueBucket = bucket
         return size
     }
+    private fun flushPending() {
+        val ws = current ?: return
+        if (!ready) return
+        main.removeCallbacks(resumeSend)
+        if (!pending.flush(SystemClock.elapsedRealtime(),{ queueSize(ws) },{ send(ws,it) })) {
+            failed(ws,State.RETRY)
+        } else if (pending.size > 0) {
+            // Also resume after capture goes silent or the user presses Pause.
+            main.postDelayed(resumeSend,150)
+        }
+    }
+
     private val deferred = ArrayDeque<ByteArray>()
     private var ready = false
     private var closed = false
@@ -105,17 +120,23 @@ class Session(private val c: Context, private val secret: String, private val st
         if (!closed && !paused && current == null && SystemClock.elapsedRealtime() >= retryAt) connect()
     }
 
+    @Synchronized fun networkRestored() {
+        if (closed || paused || previous != State.RETRY || current != null) return
+        main.removeCallbacks(retry)
+        failures = 0
+        retryAt = 0
+        Diagnostics.log(Event.COOLDOWN,"networkRestored=true cooldownMs=0 immediateReconnect=true")
+        start()
+    }
+
     @Synchronized fun pause(done: (Boolean) -> Unit) {
         if (closed || paused) return
         paused = true
         main.removeCallbacksAndMessages(null)
         main.postDelayed({ done(true) },4000)
         val ws = current
-        if (ws != null && turn.end()) {
-            // A connection still negotiating must send its queued audio before the end marker.
-            if (!ready) pending.addLast(Packet(GoogleLive.end))
-            else if (!send(ws,Packet(GoogleLive.end))) failed(ws,State.RETRY)
-        }
+        if (ws != null && turn.end()) pending.add(Packet(GoogleLive.end))
+        flushPending()
         if (ws == null) turn.reset()
         speaker.whenDrained { main.post { done(false) } }
     }
@@ -143,7 +164,10 @@ class Session(private val c: Context, private val secret: String, private val st
         start()
     }
 
+    @Synchronized fun translating() = turn.finishing || draining != null || speaker.active()
+
     @Synchronized fun blocked(value: Boolean) {
+        if (value && translating()) return
         if (value && previous in listOf(State.LIVE,State.WAITING)) show(State.BLOCKED)
         if (!value && previous == State.BLOCKED) show(if (ready && active) State.LIVE else State.WAITING)
     }
@@ -151,34 +175,32 @@ class Session(private val c: Context, private val secret: String, private val st
     fun push(frame: ByteArray?) = push(frame,false)
     @Synchronized fun push(frame: ByteArray?, preRoll: Boolean) {
         if (closed || paused) return
-        if (current == null && frame == null && pending.isEmpty()) return
+        if (current == null && frame == null && pending.size == 0) return
         if (previous == State.QUOTA && SystemClock.elapsedRealtime() < retryAt) return
         if (frame != null) turn.input() else if (!turn.end()) return
         if (frame != null && !active) {
             active = true
             if (ready) show(State.LIVE)
         }
-        val packet = Packet(frame?.let(GoogleLive::frame) ?: GoogleLive.end,preRoll)
-        if (ready) {
-            val ws = current ?: return
-            if (queueSize(ws) > 256000 || !send(ws,packet)) failed(ws,State.RETRY)
-            return
-        }
-        if (pending.size >= 45) {
-            pending.removeFirst()
-            Diagnostics.log(Event.NETWORK,"pending=45 dropped=1")
-        }
-        pending.addLast(packet)
+        pending.add(Packet(frame?.let(GoogleLive::frame) ?: GoogleLive.end,preRoll))
+        flushPending()
         if (current == null) start()
     }
 
     private fun connect() {
+        main.removeCallbacks(retry)
+        pending.reconnect()
         show(State.CONNECTING)
         metrics = Metrics(SystemClock.elapsedRealtime())
         Diagnostics.log(Event.CONNECT,"WebSocket")
         val ws = GoogleLive.http.newWebSocket(GoogleLive.request(secret),listener)
         current = ws
-        main.postDelayed({ synchronized(this) { if (!ready && current === ws) { Diagnostics.log(Event.NETWORK,"setupTimeoutMs=15000"); failed(ws, State.RETRY) } } },15000)
+        main.postDelayed({ synchronized(this) {
+            if (current === ws && !metrics.opened) {
+                Diagnostics.log(Event.NETWORK,"openTimeoutMs=30000")
+                failed(ws,State.RETRY)
+            }
+        } },30000)
     }
 
     private fun finishDrain() {
@@ -203,9 +225,10 @@ class Session(private val c: Context, private val secret: String, private val st
         current = null
         ready = false
         ws.cancel()
+        main.removeCallbacks(resumeSend)
         active = false
         if (paused || kind != State.RETRY) pending.clear()
-        if (pending.isEmpty()) {
+        if (pending.size == 0) {
             turn.reset()
             speaker.wake()
         }
@@ -217,7 +240,7 @@ class Session(private val c: Context, private val secret: String, private val st
                 val delay = cooldown(failures++,kind == State.QUOTA)
                 Diagnostics.log(Event.COOLDOWN,"kind=$kind cooldownMs=$delay attempt=$failures")
                 retryAt = SystemClock.elapsedRealtime() + delay
-                main.postDelayed({ synchronized(this) { if (previous == kind) start() } },delay)
+                main.postDelayed(retry,delay)
             }
         }
         show(kind)
@@ -239,8 +262,9 @@ class Session(private val c: Context, private val secret: String, private val st
             if (ws === current && data.has("setupComplete")) {
                 Diagnostics.log(Event.READY,"setupComplete ms=${now-clock.open} totalMs=${now-clock.start} pending=${pending.size}")
                 ready = true
-                show(if (active || pending.isNotEmpty()) State.LIVE else State.WAITING)
-                while (pending.isNotEmpty()) if (!send(ws,pending.removeFirst())) { failed(ws,State.RETRY); return }
+                show(if (active || pending.size > 0) State.LIVE else State.WAITING)
+                flushPending()
+                if (current !== ws) return
                 if (!paused) main.postDelayed({ synchronized(this) { if (current === ws) failures = 0 } },90000)
             }
             GoogleLive.audio(data) {
@@ -284,8 +308,19 @@ class Session(private val c: Context, private val secret: String, private val st
             synchronized(this@Session) {
                 if (webSocket === current && !closed) {
                     metrics.open = SystemClock.elapsedRealtime()
+                    metrics.opened = true
                     Diagnostics.log(Event.OPEN,"onOpen ms=${metrics.open-metrics.start} HTTP=${response.code}")
-                    if (!webSocket.send(setup)) Diagnostics.log(Event.NETWORK,"setup send=false")
+                    if (!webSocket.send(setup)) {
+                        Diagnostics.log(Event.NETWORK,"setup send=false")
+                        failed(webSocket,State.RETRY)
+                        return
+                    }
+                    main.postDelayed({ synchronized(this@Session) {
+                        if (current === webSocket && !ready) {
+                            Diagnostics.log(Event.NETWORK,"setupTimeoutMs=30000")
+                            failed(webSocket,State.RETRY)
+                        }
+                    } },30000)
                 } else webSocket.cancel()
             }
         }

@@ -38,7 +38,7 @@ class PauseTest {
         turn.input()
         turn.audio()
         output.add(frame,0)
-        pump(200)
+        pump(600)
         assertTrue(output.idle())
         assertEquals(2400L,written)
         assertTrue(turn.end())

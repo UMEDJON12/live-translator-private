@@ -8,6 +8,9 @@ import android.database.ContentObserver
 import android.graphics.PixelFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.*
 import android.provider.Settings
 import android.view.*
@@ -70,6 +73,20 @@ object Control {
     }
 }
 
+// Ignore repeated capability notifications and late loss of the previous network.
+internal class NetworkRecovery<T : Any> {
+    private var validated: T? = null
+    fun update(network: T, online: Boolean): Boolean {
+        if (!online) {
+            if (validated == network) validated = null
+            return false
+        }
+        if (validated == network) return false
+        validated = network
+        return true
+    }
+}
+
 class LiveService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private var projection: MediaProjection? = null
@@ -81,6 +98,28 @@ class LiveService : Service() {
     private var generation = 0
     private var bubble: LinearLayout? = null
     private val windows by lazy { getSystemService(WindowManager::class.java)!! }
+    private var connectivity: ConnectivityManager? = null
+    private var recovery = NetworkRecovery<Network>()
+    private val changes = object : ConnectivityManager.NetworkCallback() {
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            if (connectivity == null) return
+            val online = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            if (recovery.update(network,online)) session?.networkRestored()
+        }
+        override fun onLost(network: Network) {
+            recovery.update(network,false)
+        }
+    }
+    private fun watchNetwork() {
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return
+        try {
+            manager.registerDefaultNetworkCallback(changes,main)
+            connectivity = manager
+        } catch (e: RuntimeException) {
+            Diagnostics.log(Event.NETWORK,"registerDefaultNetworkCallback",e)
+        }
+    }
     private val revocation = object : MediaProjection.Callback() {
         override fun onStop() { if (projection != null) { Diagnostics.log(Event.REVOKED,"MediaProjection.onStop"); stop() } }
     }
@@ -109,6 +148,7 @@ class LiveService : Service() {
                     mp.registerCallback(revocation,main)
                     for (name in listOf(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,Settings.Secure.TTS_DEFAULT_SYNTH))
                         contentResolver.registerContentObserver(Settings.Secure.getUriFor(name),false,accessObserver)
+                    watchNetwork()
                     begin()
                 } catch (e: Exception) { Diagnostics.log(Event.SERVICE,"startForeground",e); stop(State.DENIED) }
             }
@@ -185,6 +225,10 @@ class LiveService : Service() {
     }
     fun stop(reason: State = State.STOPPED) {
         silence()
+        runCatching { connectivity?.unregisterNetworkCallback(changes) }
+            .onFailure { Diagnostics.log(Event.NETWORK,"unregisterNetworkCallback",it) }
+        connectivity = null
+        recovery = NetworkRecovery()
         input?.close()
         input = null
         contentResolver.unregisterContentObserver(accessObserver)

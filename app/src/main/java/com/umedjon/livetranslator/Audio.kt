@@ -30,11 +30,23 @@ fun excluded(c: Context): Set<Int> {
     return ids
 }
 
+// Count only consecutive silent 100 ms frames with an active media source.
+// Our own navigation speech can also make isMusicActive true.
+internal class CaptureWarning {
+    var silent = 0
+        private set
+
+    fun update(sound: Boolean, translating: Boolean, media: () -> Boolean): Boolean {
+        silent = if (sound || translating || !media()) 0 else minOf(100,silent+1)
+        return silent == 100
+    }
+}
+
 class MediaInput(private val c: Context, projection: MediaProjection, private val failure: ()->Unit) {
     val excludedIds = excluded(c)
     private class Route(val session: Session) {
         val gate = VoiceGate { session.push(it,true) }
-        var silent = 0
+        val warning = CaptureWarning()
         var warned = false
     }
     @Volatile private var route: Route? = null
@@ -53,10 +65,13 @@ class MediaInput(private val c: Context, projection: MediaProjection, private va
                 session.reset()
             }
         },session::push)
-        token.silent = if (sound) 0 else token.silent+1
-        val warning = token.silent >= 100 && manager.isMusicActive
+        val warning = token.warning.update(sound,!sound && session.translating()) {
+            manager.isMusicActive && runCatching {
+                manager.activePlaybackConfigurations.any { it.audioAttributes.usage == AudioAttributes.USAGE_MEDIA }
+            }.getOrDefault(false)
+        }
         if (warning != token.warned) {
-            Diagnostics.log(Event.BLOCK,"BLOCKED=$warning silentMs=${token.silent*100L} isMusicActive=${manager.isMusicActive}")
+            Diagnostics.log(Event.BLOCK,"BLOCKED=$warning silentMs=${token.warning.silent*100L} externalMedia=$warning")
             token.warned = warning
             session.blocked(warning)
         }
@@ -132,7 +147,8 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
         .setAudioAttributes(attrs).setOnAudioFocusChangeListener { Diagnostics.log(Event.FOCUS,"onAudioFocusChange=$it") }.build()
     // Serialize non-blocking writes and flush. Nothing dequeued can escape a reset.
     private val lock = Object()
-    private var stream = Playout()
+    private val jitter = JitterBuffer()
+    private var stream = Playout(jitter)
     private var track: AudioTrack? = null
     private val speed = PlaybackSpeed { rate ->
         val player = checkNotNull(track)
@@ -166,7 +182,7 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
                     .setAudioFormat(AudioFormat.Builder().setSampleRate(24000).setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                     // Streaming at 2x requires more than twice the minimum. Add one PCM16 frame.
-                    .setBufferSizeInBytes(maxOf(400*48,AudioTrack.getMinBufferSize(24000,
+                    .setBufferSizeInBytes(maxOf(700*48,AudioTrack.getMinBufferSize(24000,
                         AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)*2 + 2))
                     .setTransferMode(AudioTrack.MODE_STREAM).build()
                 synchronized(lock) {
@@ -209,20 +225,39 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
         val unwritten = pending?.let { (it.size-offset)/2 } ?: 0
         val backlogMs = (inTrack + unwritten + stream.queuedFrames) / 24
         peakMs = maxOf(peakMs,backlogMs)
-        if (Diagnostics.enabled && now >= checkAt) {
+        if (now >= checkAt && (playing || emptySince >= 0)) {
             checkAt = now + 100
             val underruns = try { player.underrunCount } catch (e: RuntimeException) {
                 Diagnostics.log(Event.AUDIO,"getUnderrunCount",e)
                 checkAt = Long.MAX_VALUE
                 lastUnderruns
             }
-            if (underruns > lastUnderruns)
-                Diagnostics.log(Event.STARVED,"underrun=${underruns-lastUnderruns} total=$underruns backlogMs=$backlogMs")
+            if (underruns > lastUnderruns) {
+                stream.underrun(now)
+                Diagnostics.log(Event.STARVED,"underrun=${underruns-lastUnderruns} total=$underruns backlogMs=$backlogMs targetMs=${jitter.targetMs}")
+            }
             lastUnderruns = underruns
         }
+        if (playing && inTrack == 0L && pending == null && stream.idle()) {
+            // Stop feeding a dry track even if turnComplete is still in flight.
+            // Keep the turn and ducking grace period independent from track state.
+            player.pause()
+            player.flush()
+            playing = false
+            written = 0
+            progress = PlaybackProgress()
+            stream.drained()
+            emptySince = now
+            if (waiting()) {
+                stream.underrun(now)
+                Diagnostics.log(Event.STARVED,"empty waitingForTurn=true targetMs=${jitter.targetMs}")
+            }
+            peak()
+        }
+        if (held && emptySince >= 0 && now-emptySince >= 500) releaseFocus()
         speed.update(now,backlogMs,c.speechSpeed,c.autoSpeed)
         if (pending == null) {
-            val buffered = if (playing && Build.VERSION.SDK_INT >= 31) speed.bufferedMs(inTrack) else null
+            val buffered = if (playing) speed.bufferedMs(inTrack) else null
             pending = stream.next(now,volume,buffered,speed.applied)
             offset = 0
         }
@@ -238,7 +273,7 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
                         return 0
                     }
                 }
-                return 20
+                return 5
             }
             val complete = state == PlaybackProgress.State.DRAINED
             if (complete && drained != null) {
@@ -247,22 +282,7 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
                 drained = null
                 return 500
             }
-            if (!playing) return 500
-            if (emptySince < 0) {
-                emptySince = now
-                if (!complete) Diagnostics.log(Event.STARVED,"empty waitingForTurn=true")
-                peak()
-            }
-            if (now-emptySince < 500) return 20
-            releaseFocus()
-            if (!complete) return 500
-            player.pause()
-            player.flush()
-            playing = false
-            written = 0
-            progress = PlaybackProgress()
-            stream.drained()
-            return 500
+            return if (held || speed.applied != 1f) 50 else 500
         }
         if (part.isEmpty()) { pending = null; return 0 }
         if (emptySince >= 0) Diagnostics.log(Event.REFILL,"gapMs=${now-emptySince} backlogMs=$backlogMs")
@@ -288,8 +308,7 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
         if (!closed) {
             val now = SystemClock.elapsedRealtime()
             val before = stream.dropped
-            for (i in bytes.indices step 4800)
-                stream.add(bytes.copyOfRange(i,minOf(i+4800,bytes.size)),now)
+            stream.add(bytes,now)
             peakMs = maxOf(peakMs,stream.queuedFrames / 24L)
             if (stream.dropped > before) Diagnostics.log(Event.DROPPED,"dropped=${stream.dropped-before} total=${stream.dropped}")
             lock.notifyAll()
@@ -304,6 +323,7 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
             lock.notifyAll()
         }
     }
+    fun active() = synchronized(lock) { playing || pending != null || !stream.idle() }
     fun wake() = synchronized(lock) { lock.notifyAll() }
     fun whenDrained(callback: () -> Unit) = synchronized(lock) {
         drained = callback
@@ -313,7 +333,8 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
         drained = null
         progress = PlaybackProgress()
         peak()
-        stream = Playout()
+        jitter.end()
+        stream = Playout(jitter)
         pending = null
         offset = 0
         written = 0

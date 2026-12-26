@@ -13,8 +13,8 @@ object GoogleLive {
     private const val host = "generativelanguage.googleapis.com"
     const val socket = "wss://$host/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
-        .connectTimeout(12,TimeUnit.SECONDS).readTimeout(18,TimeUnit.SECONDS)
-        .pingInterval(15,TimeUnit.SECONDS).build()
+        .connectTimeout(25,TimeUnit.SECONDS).readTimeout(30,TimeUnit.SECONDS)
+        .writeTimeout(25,TimeUnit.SECONDS).pingInterval(22,TimeUnit.SECONDS).build()
     fun request(key: String, url: String = socket) = Request.Builder().url(url)
         .header("x-goog-api-key", key).build().also { require(it.url.isHttps && it.url.host == host) }
 

@@ -20,6 +20,7 @@ for attr, expected in [("minSdkVersion", 29), ("targetSdkVersion", 37)]:
     assert re.fullmatch(str(expected) + r"(?:\.0)?", actual), (attr, actual)
 permissions = {node.attrib[android+"name"] for node in manifest.findall("uses-permission")}
 assert "android.permission.RECORD_AUDIO" in permissions
+assert "android.permission.ACCESS_NETWORK_STATE" in permissions
 assert "android.permission.FOREGROUND_SERVICE_MICROPHONE" not in permissions
 assert all(node.get(android+"permission") != "android.permission.BIND_ACCESSIBILITY_SERVICE"
            for node in manifest.findall("application/service"))
@@ -45,7 +46,7 @@ with ZipFile(apk) as z:
     assert b"com.google.firebase.MESSAGING_EVENT" not in Path(sys.argv[2]).with_name("manifest.xml").read_bytes()
     for token in [b'MainActivity;',b'StartActivity;',b'LiveService;',b'audioStreamEnd',b'UpdateDownloadService;',b'AudioPlaybackCaptureConfiguration',b'excludeUid',
                   b'setPlaybackParams',b'setPitch',b'setSpeed',b'speechSpeed',b'autoSpeed',
-                  b'getUnderrunCount',b'setDefaultUncaughtExceptionHandler',b'android.intent.action.CREATE_DOCUMENT',
+                  b'registerDefaultNetworkCallback',b'unregisterNetworkCallback',b'getActivePlaybackConfigurations',b'getUnderrunCount',b'setDefaultUncaughtExceptionHandler',b'android.intent.action.CREATE_DOCUMENT',
                   b'android.intent.action.SEND',b'TTFA',b'updates/stable.json',b'Content-Range',b'Download/Live Translator',b'setAllowedCapturePolicy',b'gemini-4-live-translate',b'translationConfig',b'BidiGenerateContent']:
         assert token in dex, token
     assert not any(n.endswith(('.p12','.jks','.session','.env')) for n in z.namelist())
