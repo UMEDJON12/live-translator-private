@@ -47,20 +47,37 @@ class MovieTest {
         repeat(10) { push(quiet) }
         push(speech)
         assertTrue(gate.active(24000,1000,true))
-        assertFalse(gate.active(26400,1100,true))
+        assertTrue(gate.active(26400,1100,true))
+        assertTrue(gate.active(31776,1324,true))
+        assertFalse(gate.active(31800,1325,true))
         assertTrue(gate.active(38400,1600,true))
         assertFalse(gate.active(38640,1610,false))
         gate.flushed(false)
         assertFalse(gate.active(0,1620,true))
     }
 
-    @Test fun emptyTrackKeepsOnlyHalfASecondOfGraceAtDoubleSpeed() {
+    @Test fun emptyTrackKeepsRealTimeGraceAtDoubleSpeed() {
         val gate = OutputVoiceGate()
         gate.written(tone(900,1200,24000),0,4800,100)
         assertTrue(gate.active(2400,50,true))
         gate.flushed(true)
-        assertTrue(gate.active(0,549,true))
-        assertFalse(gate.active(0,550,true))
+        assertTrue(gate.active(0,774,true))
+        assertFalse(gate.active(0,775,true))
+    }
+
+    @Test fun breathsDoNotReleaseFocusJustBeforeSpeechResumes() {
+        for (gap in listOf(512,530,555)) {
+            val gate = OutputVoiceGate()
+            val speech = tone(900,1200,24000)
+            gate.written(speech,0,speech.size,100)
+            assertTrue(gate.active(2400,100,true))
+            gate.flushed(true)
+            for (ms in 500 until gap) assertTrue(gate.active(0,100L+ms,true))
+            gate.written(speech,0,speech.size,100)
+            assertTrue(gate.active(0,100L+gap,true))
+            assertTrue(gate.active(2400,200L+gap,true))
+            assertFalse(gate.active(2400,925L+gap,true))
+        }
     }
 
     @Test fun stableNetworkStartsEarlyAndStarvationRestoresSafetyMargin() {
@@ -68,10 +85,10 @@ class MovieTest {
         repeat(151) { jitter.packet(it*100L) }
         assertEquals(350,jitter.targetMs)
         repeat(150) { jitter.packet(15100+it*100L) }
-        assertEquals(250,jitter.targetMs)
+        assertEquals(300,jitter.targetMs)
         jitter.end()
         val playout = Playout(jitter)
-        playout.add(ByteArray(250*48),40000)
+        playout.add(ByteArray(300*48),40000)
         assertNotNull(playout.next(40000,100))
         jitter.starved(40250)
         assertEquals(650,jitter.targetMs)

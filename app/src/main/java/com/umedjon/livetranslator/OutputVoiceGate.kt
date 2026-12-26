@@ -33,7 +33,7 @@ internal class OutputVoiceGate {
         // even during speed changes, silent packets and network stalls.
         while (voiced.isNotEmpty() && voiced.first() <= played + 240) {
             voiced.removeFirst()
-            until = now + 500
+            until = now + 725
         }
         if (!enabled) until = -1
         return now < until

@@ -86,5 +86,12 @@ internal class PlaybackSpeed(private val setSpeed: (Float) -> Unit) {
         false
     }
 
+    // Trimming must preserve the same safety margin as a rate increase
+    // until the next opportunity to slow down.
+    fun protectedFrames(now: Long): Int {
+        if (applied <= 1f || now >= nextChange) return 0
+        return (((nextChange-now)*applied + 250)*24).roundToInt()
+    }
+
     fun bufferedMs(frames: Long) = (frames.coerceAtLeast(0) / (24.0 * applied)).toLong()
 }

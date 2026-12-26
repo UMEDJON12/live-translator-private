@@ -16,7 +16,8 @@ internal class JitterBuffer {
     fun packet(now: Long) {
         val gap = if (last < 0) 0 else now-last
         last = now
-        if (gap >= 375) {
+        if (gap >= 500) {
+            longestGap = 0
             stableMs = 0
             if (lastGap >= 0 && now-lastGap <= 5000) {
                 raise("packetGap",gap)
@@ -25,16 +26,13 @@ internal class JitterBuffer {
                 lastGap = now
                 if (targetMs < 450) change(450,"packetGap",gap)
             }
-        } else if (gap >= 280 && targetMs <= 450) {
-            stableMs = 0
-            if (targetMs < 450) change(450,"packetGap",gap)
         } else {
             longestGap = maxOf(longestGap,gap)
             stableMs += gap
             if (stableMs >= 15000) {
                 stableMs = 0
                 // Leave a margin above the longest recent packet interval.
-                val floor = if (longestGap <= 220) 250 else 300
+                val floor = if (longestGap >= 300) 400 else 300
                 longestGap = 0
                 change(maxOf(floor,targetMs-100),"stable",gap)
             }
@@ -44,6 +42,7 @@ internal class JitterBuffer {
     fun end() { last = -1 }
 
     fun starved(now: Long) {
+        longestGap = 0
         stableMs = 0
         // An empty software queue and a delayed hardware counter can report the same gap.
         if (lastStarved >= 0 && now-lastStarved < 750) return
@@ -62,7 +61,8 @@ internal class JitterBuffer {
 
 // 24 kHz mono PCM16. An empty entry marks a server turn boundary.
 class Playout internal constructor(private val jitter: JitterBuffer = JitterBuffer()) {
-    private val queue = ArrayDeque<ByteArray>()
+    private class Packet(val pcm: ByteArray, val quiet: Boolean)
+    private val queue = ArrayDeque<Packet>()
     private var queued = 0
     private var offset = 0
     private var started = false
@@ -77,14 +77,14 @@ class Playout internal constructor(private val jitter: JitterBuffer = JitterBuff
         private set
 
     fun add(part: ByteArray, now: Long) {
-        if (part.isEmpty() && (queue.lastOrNull()?.isEmpty() == true || queue.isEmpty() && !started)) return
+        if (part.isEmpty() && (queue.lastOrNull()?.pcm?.isEmpty() == true || queue.isEmpty() && !started)) return
         if (part.isEmpty()) jitter.end() else jitter.packet(now)
         while (queue.size >= 200) {
-            queued -= queue.removeFirst().size - offset
+            queued -= queue.removeFirst().pcm.size - offset
             offset = 0
             dropped++
         }
-        queue.addLast(part)
+        queue.addLast(Packet(part,isQuiet(part)))
         queued += part.size
         if (waitingSince < 0) waitingSince = now
         lastPacket = now
@@ -92,6 +92,80 @@ class Playout internal constructor(private val jitter: JitterBuffer = JitterBuff
 
     // Includes the uncommitted fade-out. Turn markers have no duration.
     val queuedFrames: Int get() = (queued + tail.size) / 2
+
+    // Examine the entire raw packet before gain. Even a single peak or a
+    // quiet consonant in one 10 ms window protects the whole packet.
+    private fun isQuiet(pcm: ByteArray): Boolean {
+        for (start in pcm.indices step 480) {
+            val end = minOf(pcm.size,start+480)
+            var energy = 0
+            for (i in start until end step 2) {
+                val sample = (pcm[i].toInt() and 255) or (pcm[i+1].toInt() shl 8)
+                if (abs(sample) > 48) return false
+                energy += sample*sample
+            }
+            if (energy > 16*16*((end-start)/2)) return false
+        }
+        return pcm.isNotEmpty() // A turn marker is never silence.
+    }
+
+    // Include AudioTrack, pending writes and the raw tail in the budget.
+    // Only uncommitted packets can be shortened. Return removed PCM frames.
+    internal fun trimSilence(bufferedFrames: Long, speed: Float, protectedFrames: Int = 0): Int {
+        val reserve = maxOf(protectedFrames,(maxOf(450,jitter.targetMs)*24*speed).roundToInt())
+        val excess = (bufferedFrames+queuedFrames-reserve).coerceIn(0L,queued/2L).toInt()
+        var removed = 0
+        var index = 0
+        while (index < queue.size && excess-removed >= 240) {
+            if (!queue[index].quiet) { index++; continue }
+            val first = index
+            var bytes = if (first == 0) -offset else 0
+            while (index < queue.size && queue[index].quiet) {
+                bytes += queue[index++].pcm.size
+            }
+            // Preserve 40 ms on each side, including before a future packet
+            // whose contents are not yet known. Never join across a turn.
+            val guard = 40*48
+            val cut = minOf((excess-removed)*2,bytes-2*guard)
+            if (cut < 480) continue
+            val kept = ByteArray(bytes-cut)
+            copyQuiet(first,0,kept,0,guard)
+            copyQuiet(first,guard+cut,kept,guard,kept.size)
+            // Fade to and from zero entirely inside the retained silence.
+            for (frame in 0 until 120) {
+                fadeQuiet(kept,guard-2-2*frame,frame)
+                fadeQuiet(kept,guard+2*frame,frame)
+            }
+            if (first == 0) offset = 0
+            queue[first] = Packet(kept,true)
+            queue.subList(first+1,index).clear()
+            index = first+1
+            queued -= cut
+            removed += cut/2
+        }
+        return removed
+    }
+
+    private fun copyQuiet(first: Int, skip: Int, out: ByteArray, start: Int, end: Int) {
+        var index = first
+        var from = skip + if (first == 0) offset else 0
+        var at = start
+        while (at < end) {
+            val pcm = queue[index++].pcm
+            if (from >= pcm.size) { from -= pcm.size; continue }
+            val count = minOf(end-at,pcm.size-from)
+            pcm.copyInto(out,at,from,from+count)
+            at += count
+            from = 0
+        }
+    }
+
+    private fun fadeQuiet(pcm: ByteArray, i: Int, frame: Int) {
+        val raw = (pcm[i].toInt() and 255) or (pcm[i+1].toInt() shl 8)
+        val sample = raw*frame/119
+        pcm[i] = sample.toByte()
+        pcm[i+1] = (sample shr 8).toByte()
+    }
 
     fun underrun(now: Long) {
         jitter.starved(now)
@@ -108,12 +182,12 @@ class Playout internal constructor(private val jitter: JitterBuffer = JitterBuff
             // A lone short packet cannot wait for an adaptive target indefinitely.
             val deadline = if (queue.size == 1) 600 else maxOf(600,target+50)
             if (((target >= 450 && queue.size < 2) || queued < target*48*speed) &&
-                wait < deadline && queue.none { it.isEmpty() }) return null
+                wait < deadline && queue.none { it.pcm.isEmpty() }) return null
             Diagnostics.log(Event.JITTER,"waitMs=$wait queuedMs=${queuedFrames/24} targetMs=$target speed=$speed")
             started = true
         }
         // Keep 200 whole packets in the queue but apply volume in <=100 ms slices.
-        val part = queue.firstOrNull()?.let { packet ->
+        val part = queue.firstOrNull()?.pcm?.let { packet ->
             val start = offset
             val stop = minOf(start+4800,packet.size)
             offset = stop

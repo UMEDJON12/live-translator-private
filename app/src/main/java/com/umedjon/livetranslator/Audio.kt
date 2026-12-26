@@ -167,9 +167,16 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
     private var lastUnderruns = 0
     private var checkAt = 0L
     private var peakMs = 0L
+    private var trimmedFrames = 0L
+    private var reportTrimAt = 0L
     private val outputGate = OutputVoiceGate()
     private var voiceActive = false
     private var retryFocusAt = 0L
+
+    private fun reportTrim() {
+        if (trimmedFrames > 0) Diagnostics.log(Event.TRIM,"trimmedMs=${trimmedFrames/24}")
+        trimmedFrames = 0
+    }
 
     private fun peak() {
         if (peakMs > 0) Diagnostics.log(Event.PEAK,"peakMs=$peakMs")
@@ -236,7 +243,7 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
         }
         val inTrack = (written - played).coerceAtLeast(0)
         val unwritten = pending?.let { (it.size-offset)/2 } ?: 0
-        val backlogMs = (inTrack + unwritten + stream.queuedFrames) / 24
+        var backlogMs = (inTrack + unwritten + stream.queuedFrames) / 24
         peakMs = maxOf(peakMs,backlogMs)
         if (now >= checkAt && (playing || emptySince >= 0)) {
             checkAt = now + 100
@@ -268,6 +275,14 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
             }
             peak()
         }
+        // Remove excess silence before the rate controller sees the backlog.
+        val trimmed = stream.trimSilence(inTrack+unwritten,speed.applied,speed.protectedFrames(now))
+        if (trimmed > 0) {
+            if (trimmedFrames == 0L) reportTrimAt = now+15000
+            trimmedFrames += trimmed
+            backlogMs = (inTrack + unwritten + stream.queuedFrames) / 24
+        }
+        if (trimmedFrames > 0 && (now >= reportTrimAt || !playing && stream.idle())) reportTrim()
         speed.update(now,backlogMs,c.speechSpeed,c.autoSpeed)
         if (pending == null) {
             val buffered = if (playing) speed.bufferedMs(inTrack) else null
@@ -341,6 +356,7 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
         drained = null
         progress = PlaybackProgress()
         peak()
+        reportTrim()
         jitter.end()
         outputGate.flushed(keepGrace = false)
         if (voiceActive) Diagnostics.log(Event.OUTPUT_GATE,"active=false reset=true")

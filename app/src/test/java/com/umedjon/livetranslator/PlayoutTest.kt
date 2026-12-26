@@ -68,7 +68,7 @@ class PlayoutTest {
 
     @Test fun repeatedGapsRaiseTargetAndOnlyStableAudioLowersIt() {
         val jitter = JitterBuffer()
-        repeat(5) { jitter.packet(it*400L) }
+        repeat(5) { jitter.packet(it*500L) }
         assertEquals(850,jitter.targetMs)
         jitter.end()
         jitter.packet(60000)
@@ -81,10 +81,31 @@ class PlayoutTest {
         assertEquals(350,jitter.targetMs)
         repeat(120) { jitter.packet(135250L+it*250) }
         assertEquals(300,jitter.targetMs)
-        jitter.packet(165400L)
+        jitter.packet(165500L)
         assertEquals(450,jitter.targetMs)
-        jitter.packet(165800L)
+        jitter.packet(166000L)
         assertEquals(650,jitter.targetMs)
+    }
+
+    @Test fun regularGeminiIntervalsRecoverFromMaximumTarget() {
+        val jitter = JitterBuffer()
+        jitter.starved(0)
+        jitter.starved(1000)
+        assertEquals(850,jitter.targetMs)
+        var now = 2000L
+        jitter.packet(now)
+        val gaps = listOf(280,320,375,380,290)
+        repeat(900) {
+            now += gaps[it%gaps.size]
+            jitter.packet(now)
+            if (it >= 300) assertEquals(400,jitter.targetMs)
+        }
+        jitter.packet(now+499)
+        assertEquals(400,jitter.targetMs)
+        jitter.packet(now+999)
+        assertEquals(450,jitter.targetMs)
+        repeat(3) { jitter.packet(now+1499+it*500) }
+        assertEquals(850,jitter.targetMs)
     }
 
     @Test fun burstFitsTwoHundredWholePackets() {

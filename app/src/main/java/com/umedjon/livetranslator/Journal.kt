@@ -46,6 +46,7 @@ internal enum class Event(val tag: String, val ru: String, val en: String, val e
     REFILL("Speaker","Возобновление звука","Buffer refilled"),
     JITTER("Playout","Ожидание стартового буфера","Initial buffer wait"),
     DROPPED("Playout","Переполнение очереди","Queue overflow",true),
+    TRIM("Playout","Сжатие тишины","Silence trimmed"),
     PEAK("Playout","Максимальная очередь","Peak backlog"),
     RATE("Speaker","Изменение скорости","Speed change"),
     REJECTED("Speaker","Ошибка изменения скорости","Speed change rejected",true),
