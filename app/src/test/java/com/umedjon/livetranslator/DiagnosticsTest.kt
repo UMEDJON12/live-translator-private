@@ -75,8 +75,10 @@ class DiagnosticsTest {
 
     @Test fun packetOverflowIsCounted() {
         val p = Playout()
-        repeat(125) { p.add(ByteArray(4800),0) }
+        repeat(200) { p.add(ByteArray(4800),0) }
+        assertEquals(0L,p.dropped)
+        repeat(5) { p.add(ByteArray(4800),0) }
         assertEquals(5L,p.dropped)
-        assertEquals(120*2400,p.queuedFrames)
+        assertEquals(200*2400,p.queuedFrames)
     }
 }
