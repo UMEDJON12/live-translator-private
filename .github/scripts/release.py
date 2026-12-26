@@ -31,6 +31,11 @@ assert start.attrib[android+"exported"] == "false"
 assert start.attrib[android+"excludeFromRecents"] == "true"
 assert start.attrib[android+"taskAffinity"] == ""
 assert android+"theme" in start.attrib
+provider = next(node for node in manifest.findall("application/provider")
+                if node.get(android+"authorities") == pkg+".diagnostics")
+assert provider.get(android+"exported") == "false"
+assert provider.get(android+"grantUriPermissions") == "true"
+assert not permissions.intersection({"android.permission.READ_EXTERNAL_STORAGE","android.permission.WRITE_EXTERNAL_STORAGE","android.permission.MANAGE_EXTERNAL_STORAGE"})
 fingerprint = re.search(r'certificate SHA-256 digest: ([a-f0-9]{64})',cert)[1]
 assert fingerprint == Path('.github/signing.sha256').read_text().strip()
 assert Path('app/build/outputs/mapping/release/mapping.txt').stat().st_size > 0
@@ -40,7 +45,8 @@ with ZipFile(apk) as z:
     assert b"com.google.firebase.MESSAGING_EVENT" not in Path(sys.argv[2]).with_name("manifest.xml").read_bytes()
     for token in [b'MainActivity;',b'StartActivity;',b'LiveService;',b'audioStreamEnd',b'UpdateDownloadService;',b'AudioPlaybackCaptureConfiguration',b'excludeUid',
                   b'setPlaybackParams',b'setPitch',b'setSpeed',b'speechSpeed',b'autoSpeed',
-                  b'Content-Range',b'Download/Live Translator',b'setAllowedCapturePolicy',b'gemini-4-live-translate',b'translationConfig',b'BidiGenerateContent']:
+                  b'getUnderrunCount',b'setDefaultUncaughtExceptionHandler',b'android.intent.action.CREATE_DOCUMENT',
+                  b'android.intent.action.SEND',b'TTFA',b'updates/stable.json',b'Content-Range',b'Download/Live Translator',b'setAllowedCapturePolicy',b'gemini-4-live-translate',b'translationConfig',b'BidiGenerateContent']:
         assert token in dex, token
     assert not any(n.endswith(('.p12','.jks','.session','.env')) for n in z.namelist())
 notes=json.loads(Path('changelog.json').read_text())

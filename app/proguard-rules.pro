@@ -3,3 +3,6 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
+-keepattributes SourceFile,LineNumberTable
+-keepnames class com.umedjon.livetranslator.**
+-keepclassmembers,allowoptimization class com.umedjon.livetranslator.** { <methods>; }

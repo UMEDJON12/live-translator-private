@@ -15,9 +15,12 @@ class Playout {
     private var gain = 0f
     private var first = true
 
+    var dropped = 0L
+        private set
+
     fun add(part: ByteArray, now: Long) {
         if (part.isEmpty() && (queue.lastOrNull()?.isEmpty() == true || queue.isEmpty() && !started)) return
-        while (queue.size >= 120) queued -= queue.removeFirst().size
+        while (queue.size >= 120) { queued -= queue.removeFirst().size; dropped++ }
         queue.addLast(part)
         queued += part.size
         if (waitingSince < 0) waitingSince = now
@@ -34,6 +37,7 @@ class Playout {
             if (queue.isEmpty()) return null
             // 150 ms of playback, with a deadline for short utterances and slow networks.
             if (queued < 150*48*speed && now-waitingSince < 160 && queue.none { it.isEmpty() }) return null
+            Diagnostics.log(Event.JITTER,"waitMs=${now-waitingSince} queuedMs=${queuedFrames/24} speed=$speed")
             started = true
         }
         val part = queue.removeFirstOrNull()

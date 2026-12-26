@@ -35,9 +35,9 @@ object GoogleLive {
         for (i in 0 until parts.length()) {
             val data = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
             val mime = data.optString("mimeType","audio/pcm").lowercase().replace(" ","")
-            if (mime.substringBefore(';') != "audio/pcm" || ("rate=" in mime && "rate=24000" !in mime)) continue
+            if (mime.substringBefore(';') != "audio/pcm" || ("rate=" in mime && "rate=24000" !in mime)) { Diagnostics.log(Event.API,"mimeType"); continue }
             val bytes = Base64.getDecoder().decode(data.getString("data"))
-            if (bytes.isNotEmpty() && bytes.size % 2 == 0) output(bytes)
+            if (bytes.isNotEmpty() && bytes.size % 2 == 0) output(bytes) else Diagnostics.log(Event.API,"invalidLength=${bytes.size}")
         }
     }
 
@@ -71,7 +71,8 @@ object GoogleLive {
 }
 
 // Capture supplies 100 ms of mono PCM16 at 16 kHz per frame.
-class VoiceGate {
+class VoiceGate(private val preRoll: ((ByteArray)->Unit)? = null) {
+    private var frames = 0
     private val lead = ArrayDeque<ByteArray>(2)
     private var speaking = false
     private var quiet = 0
@@ -95,15 +96,22 @@ class VoiceGate {
         if (peak < maxOf(45.0, floor*3)) floor = floor*0.9 + peak*0.1
         if (peak >= maxOf(38.0, minOf(140.0,floor*2.6))) {
             if (restart) onRestart()
+            if (!speaking) {
+                Diagnostics.log(Event.GATE,"peak=${peak.toInt()} floor=${floor.toInt()} threshold=${maxOf(38.0,minOf(140.0,floor*2.6)).toInt()}")
+                frames = 0
+            }
+            frames++
             restart = false
             heardSpeech = true
             quiet = 0
             speaking = true
-            while (lead.isNotEmpty()) send(lead.removeFirst())
+            while (lead.isNotEmpty()) (preRoll ?: send)(lead.removeFirst())
             send(frame)
         } else if (speaking) {
+            frames++
             send(frame)
             if (++quiet == 12) {
+                Diagnostics.log(Event.QUIET,"durationMs=${(frames-quiet)*100} tailMs=${quiet*100}")
                 speaking = false
                 send(null)
             }

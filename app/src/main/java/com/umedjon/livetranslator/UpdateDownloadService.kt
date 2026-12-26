@@ -11,13 +11,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 class UpdateDownloadService : Service() {
+    private val cancelWait = Object()
     private val cancelled = AtomicBoolean()
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var task: Call? = null
     private lateinit var info: Update
     private fun ensureActive() { if (cancelled.get()) throw IOException("Cancelled") }
     override fun onBind(intent: Intent?) = null
-    fun cancel() { cancelled.set(true); task?.cancel() }
+    fun cancel() { cancelled.set(true); task?.cancel(); synchronized(cancelWait) { cancelWait.notifyAll() } }
 
     private fun notice(text: String, percent: Int): Notification {
         val cancel = PendingIntent.getService(this,0,Intent(this,javaClass).setAction("cancel"),IMMUTABLE)
@@ -41,17 +42,30 @@ class UpdateDownloadService : Service() {
     }
 
     private fun transfer(file: File) {
+        for (attempt in 1..3) {
+            ensureActive()
+            try { transferOnce(file); return } catch (e: IOException) {
+                if (cancelled.get()) throw e
+                val delay = retryDelay(e,attempt) ?: throw e
+                Diagnostics.log(Event.UPDATE_ERROR,"download attempt=$attempt retryMs=$delay",e)
+                progress(tr("Связь прервана. Попытка ${attempt+1} из 3…","Connection lost. Attempt ${attempt+1} of 3…"))
+                synchronized(cancelWait) { if (!cancelled.get()) cancelWait.wait(delay) }
+            }
+        }
+    }
+    private fun transferOnce(file: File) {
         if (info.size > 0 && file.length() == info.size) return
         var offset = file.length()
         if (offset > info.size || info.size == 0L) { file.delete(); offset = 0 }
         val onCall: (Call)->Unit = { task = it; ensureActive() }
-        var response = Updates.fetch(info.url,offset,onCall)
+        var response = Updates.fetch(info.url,offset,call=onCall)
         if (offset>0 && response.code==416) {
             response.close()
             offset = 0
-            response = Updates.fetch(info.url,0,onCall)
+            response = Updates.fetch(info.url,0,call=onCall)
         }
         response.use { r ->
+            r.validate(true)
             val body = requireNotNull(r.body)
             val plan = planDownload(r.code,offset,info.size,body.contentLength(),r.header("Content-Range"))
             val label = if (plan.offset>0) tr("Докачка","Resuming download") else tr("Скачивание","Downloading")
@@ -89,11 +103,19 @@ class UpdateDownloadService : Service() {
             error = tr("Не удалось сохранить APK. Проверьте свободное место.","Could not save APK. Check available storage.")
             UpdateFiles.publish(this,file,info,::ensureActive)
         }
+        result.onFailure {
+            if (!cancelled.get()) {
+                Diagnostics.log(Event.UPDATE_ERROR,"download",it)
+                if (it is IOException) error = updateError(it)
+            }
+        }
         val stopped = cancelled.get() && result.isFailure
-        if (stopped || result.isSuccess) file.delete()
+        if (result.isSuccess) file.delete()
         val detail = when {
             result.isSuccess -> tr("Обновление проверено и сохранено","Update verified and saved")+"\n"+UPDATE_FOLDER
-            stopped -> tr("Загрузка отменена","Download cancelled")
+            stopped && file.length() > 0 -> tr("Загрузка отменена. Неполный файл сохранён. Скачивание можно продолжить позже.",
+                "Download cancelled. Partial file saved. You can resume later.")
+            stopped -> tr("Загрузка отменена. Скачивание можно повторить позже.","Download cancelled. You can try again later.")
             file.length() > 0 && file.length() < info.size -> error+"\n"+tr("Неполный файл сохранён. При повторе загрузка продолжится.",
                 "Partial file saved. Retry to resume.")
             else -> error
@@ -108,7 +130,7 @@ class UpdateDownloadService : Service() {
             val hidden = Updates.background
             Updates.display(when {
                 hidden -> UpdateWindow.NONE
-                stopped -> UpdateWindow.NONE
+                stopped -> UpdateWindow.MESSAGE
                 result.isSuccess -> UpdateWindow.SAVED
                 else -> UpdateWindow.RETRY
             })
@@ -137,7 +159,8 @@ class UpdateDownloadService : Service() {
         Updates.channels(this)
         try {
             startForeground(38,notice(Updates.phase,-1),ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } catch (_: RuntimeException) {
+        } catch (e: RuntimeException) {
+            Diagnostics.log(Event.UPDATE_ERROR,"foreground",e)
             Updates.busy = false
             Updates.status = tr("Android не разрешил фоновую загрузку","Android blocked background download")
             Updates.display(UpdateWindow.RETRY)

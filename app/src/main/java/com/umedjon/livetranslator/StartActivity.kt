@@ -12,6 +12,7 @@ import android.view.WindowManager
 const val OPEN_SETTINGS = "com.umedjon.livetranslator.SETTINGS"
 
 fun Activity.handleCaptureConsent(result: Int, data: Intent?) {
+    Diagnostics.log(Event.RESULT,"MediaProjection=${result == Activity.RESULT_OK && data != null}")
     if (Control.running) return
     if (result != Activity.RESULT_OK || data == null) {
         Control.update(this,State.DENIED)
@@ -19,7 +20,7 @@ fun Activity.handleCaptureConsent(result: Int, data: Intent?) {
     }
     runCatching {
         startForegroundService(Intent(this,LiveService::class.java).setAction(START).putExtra("consent",data))
-    }.onFailure { Control.update(this,State.DENIED) }
+    }.onFailure { Diagnostics.log(Event.LAUNCH,"startForegroundService",it); Control.update(this,State.DENIED) }
 }
 
 // A task of its own. Keep it alive while Android owns the permission dialogs.
@@ -30,6 +31,7 @@ class StartActivity : Activity() {
         window.decorView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         if (Control.running) { finish(); return }
         if (state != null) return // Android will deliver the pending result to this instance.
+        Diagnostics.log(Event.SILENT)
         if (Vault.read(this).isBlank()) {
             startActivity(Intent(this,MainActivity::class.java).setAction(OPEN_SETTINGS)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP))
@@ -38,21 +40,23 @@ class StartActivity : Activity() {
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
             requestCapture()
-        else runCatching { requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO),1) }
-            .onFailure { deny() }
+        else runCatching { Diagnostics.log(Event.ACCESS,"RECORD_AUDIO"); requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO),1) }
+            .onFailure { Diagnostics.log(Event.LAUNCH,"RECORD_AUDIO",it); deny() }
     }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code,permissions,results)
         if (code != 1 || isFinishing) return
+        Diagnostics.log(Event.RESULT,"RECORD_AUDIO=${results.firstOrNull() == PackageManager.PERMISSION_GRANTED}")
         if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) requestCapture() else deny()
     }
 
     private fun requestCapture() {
         if (Control.running) { finish(); return }
         runCatching {
+            Diagnostics.log(Event.ACCESS,"MediaProjection")
             startActivityForResult(getSystemService(MediaProjectionManager::class.java)!!.createScreenCaptureIntent(),2)
-        }.onFailure { deny() }
+        }.onFailure { Diagnostics.log(Event.LAUNCH,"MediaProjection",it); deny() }
     }
 
     override fun onActivityResult(code: Int, result: Int, data: Intent?) {

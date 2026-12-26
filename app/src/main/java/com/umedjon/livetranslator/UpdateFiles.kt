@@ -18,9 +18,9 @@ import java.io.OutputStream
 import java.security.MessageDigest
 
 const val UPDATE_FOLDER = "Download/Live Translator"
-fun Context.readUpdate(json: String): Update? = runCatching {
+fun Context.readUpdate(json: String): Update? = if (json.isBlank()) null else runCatching {
     Update.parse(json,packageName,BuildConfig.VERSION_CODE.toLong(),Build.VERSION.SDK_INT)
-}.getOrNull()
+}.onFailure { Diagnostics.log(Event.UPDATE_ERROR,"parse",it) }.getOrNull()
 val Context.savedUpdate get() = readUpdate(value("savedRelease"))
 fun Context.partial(info: Update) = File(filesDir,"updates/${info.hash}.part.apk")
 
@@ -82,7 +82,7 @@ object UpdateFiles {
                 .putLong("savedLength",file.length()).commit())
             success = true
         } finally {
-            if (!success) runCatching { resolver.delete(uri,null,null) }
+            if (!success) runCatching { resolver.delete(uri,null,null) }.onFailure { Diagnostics.log(Event.UPDATE_ERROR,"delete",it) }
         }
     }
 
@@ -106,7 +106,9 @@ object UpdateFiles {
             a.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri,DocumentsContract.Document.MIME_TYPE_DIR)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
         }.onFailure {
+            Diagnostics.log(Event.UPDATE_ERROR,"openFolder",it)
             runCatching { a.startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)) }
+                .onFailure { e -> Diagnostics.log(Event.UPDATE_ERROR,"downloads",e) }
             Toast.makeText(a,a.tr("Откройте папку","Open folder")+" $UPDATE_FOLDER",Toast.LENGTH_LONG).show()
         }
     }

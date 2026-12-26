@@ -42,7 +42,8 @@ class MainActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         setTheme(if (darkMode) R.style.Theme_Live_Dark else R.style.Theme_Live)
         super.onCreate(state)
-        if (!prefs.contains("target")) save("target",target)
+        val existing = prefs.contains("target")
+        if (!existing) save("target",target)
         pendingOverlay = state?.getString("overlay").orEmpty()
         settingsY = state?.getInt("settingsY") ?: 0
         navigate(state?.getString("page") ?: "home")
@@ -52,7 +53,7 @@ class MainActivity : Activity() {
                 themeButton.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS,null)
             }
         }
-        Updates.schedule(this)
+        Updates.schedule(this,existing)
         if (state == null) handle(intent)
     }
     override fun onSaveInstanceState(outState: Bundle) {
@@ -76,6 +77,8 @@ class MainActivity : Activity() {
     }
     override fun onResume() {
         super.onResume()
+        logHandler.removeCallbacks(logTick)
+        if (page == "diagnostics") logTick.run()
         Updates.foreground = true
         Control.render = { if (page == "home") render() }
         Updates.render = { updateRender?.invoke(); updateUi.refresh() }
@@ -86,12 +89,17 @@ class MainActivity : Activity() {
         Control.live?.refresh()
     }
     override fun onPause() {
+        logHandler.removeCallbacks(logTick)
         Updates.foreground = false
         Control.render = null
         Control.live?.refresh()
         Updates.render = null
         updateUi.pause()
         super.onPause()
+    }
+    override fun onStop() {
+        Updates.visit.leave(isChangingConfigurations)
+        super.onStop()
     }
     override fun onDestroy() {
         updateUi.destroy()
@@ -100,7 +108,7 @@ class MainActivity : Activity() {
     override fun onBackPressed() = navigateBack()
     private fun navigateBack() {
         when (page) {
-            "updates" -> navigate("settings")
+            "diagnostics","updates" -> navigate("settings")
             "settings" -> navigate("home")
             else -> finish()
         }
@@ -120,6 +128,9 @@ class MainActivity : Activity() {
             if (where != "home") onBackInvokedDispatcher.registerOnBackInvokedCallback(0,back!!)
         }
         if (::scroll.isInitialized && page == "settings") settingsY = scroll.scrollY
+        logHandler.removeCallbacks(logTick)
+        refreshLog = null
+        reportStatus = null
         page = where
         updateRender = null
         val gutter = maxOf(dp(16),(resources.displayMetrics.widthPixels-dp(620))/2)
@@ -145,6 +156,7 @@ class MainActivity : Activity() {
         val label = when(where) {
             "home" -> titleLive
             "settings" -> tr("Настройки","Settings")
+            "diagnostics" -> tr("Диагностика","Diagnostics")
             else -> tr("Обновления приложения","App updates")
         }
         title = label
@@ -156,6 +168,7 @@ class MainActivity : Activity() {
                 settings()
                 scroll.post { if (page == "settings") scroll.scrollTo(0,settingsY) }
             }
+            "diagnostics" -> diagnostics()
             "updates" -> { card(); updateScreen() }
         }
     }
@@ -284,7 +297,8 @@ class MainActivity : Activity() {
         updateChoices()
     }
 
-    private fun start() {
+    private fun start(retry: Boolean = false) {
+        if (!retry) Diagnostics.log(Event.START)
         if (Vault.read(this).isBlank()) { message(describe(State.KEY)); navigate("settings"); return }
         val permissions = mutableListOf<String>()
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
@@ -299,33 +313,46 @@ class MainActivity : Activity() {
                     "Android calls the permission Microphone. It is required for playback capture. The app never listens to the microphone. Allow notifications for panel controls."))
                 .setPositiveButton(android.R.string.ok) { _,_ ->
                     prefs.edit().putBoolean("asked",true).apply()
+                    Diagnostics.log(Event.ACCESS,permissions.joinToString { it.substringAfterLast('.') })
                     requestPermissions(permissions.toTypedArray(),1)
                 }
                 .setNegativeButton(android.R.string.cancel,null).show()
             return
         }
+        Diagnostics.log(Event.ACCESS,"MediaProjection")
         runCatching { startActivityForResult(getSystemService(MediaProjectionManager::class.java)!!.createScreenCaptureIntent(),2) }
-            .onFailure { Control.update(this,State.DENIED) }
+            .onFailure { Diagnostics.log(Event.LAUNCH,"MediaProjection",it); Control.update(this,State.DENIED) }
     }
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code,permissions,results)
+        permissions.forEachIndexed { i, name ->
+            Diagnostics.log(Event.RESULT,"${name.substringAfterLast('.')}=${results.getOrNull(i) == PackageManager.PERMISSION_GRANTED}")
+        }
         if (code == 5) updateUi.permissionsResult()
         if (code == 1) {
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) start()
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) start(true)
             else Control.update(this,State.DENIED)
         }
     }
     override fun onActivityResult(code: Int, result: Int, data: Intent?) {
         super.onActivityResult(code,result,data)
         when (code) {
+            6 -> if (result == RESULT_OK) {
+                val uri = data?.data
+                if (uri?.scheme == "content") exportReport(uri) else reportFailed(IllegalArgumentException())
+            } else reportResult(tr("Сохранение отменено","Save cancelled"))
             2 -> handleCaptureConsent(result,data)
             3 -> {
+                Diagnostics.log(Event.RESULT,"SYSTEM_ALERT_WINDOW=${Settings.canDrawOverlays(this)}")
                 if (Settings.canDrawOverlays(this) && pendingOverlay.isNotEmpty()) selectControls(pendingOverlay)
                 else message(tr("Нет разрешения поверх окон","Overlay permission not granted"))
                 pendingOverlay = ""
             }
-            4 -> if (packageManager.canRequestPackageInstalls()) Updates.install(this)
+            4 -> {
+                Updates.visit.enter()
+                if (packageManager.canRequestPackageInstalls()) Updates.install(this)
                 else message(tr("Установка не разрешена. APK сохранён.","Install permission denied. APK saved."))
+            }
         }
     }
 
@@ -466,6 +493,7 @@ class MainActivity : Activity() {
                     if (open) chooseVoice() else message(tr("Голосов загружено","Voices loaded")+" · "+it.size)
                 }.onFailure {
                     val code = (it as? GoogleLive.HttpError)?.code
+                    Diagnostics.log(Event.API,"voices HTTP=$code",it)
                     message(when (code) {
                         400,401,403 -> describe(State.KEY)
                         429 -> describe(State.QUOTA)
@@ -552,7 +580,7 @@ class MainActivity : Activity() {
                         keyState.text = tr("Ключ сохранён","Key saved")
                         Control.live?.reconfigure()
                         if (!Control.running) Control.update(this,State.STOPPED)
-                    }.onFailure { keyState.text = describe(State.KEY) }
+                    }.onFailure { Diagnostics.log(Event.LAUNCH,"Vault",it); keyState.text = describe(State.KEY) }
                 }.setNeutralButton(tr("Удалить ключ","Delete key")) { _,_ ->
                     Control.live?.stop()
                     Vault.write(this,"")
@@ -616,6 +644,7 @@ class MainActivity : Activity() {
         button("") {
             search(controlTitle,names,modes.indexOf(controls),false) { i ->
                 if (i != 0 && !Settings.canDrawOverlays(this)) {
+                    Diagnostics.log(Event.ACCESS,"SYSTEM_ALERT_WINDOW")
                     pendingOverlay = modes[i]
                     startActivityForResult(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:$packageName")),3)
                 } else selectControls(modes[i])
@@ -628,6 +657,7 @@ class MainActivity : Activity() {
             startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE,packageName))
         }
         card()
+        button(tr("Диагностика","Diagnostics")) { navigate("diagnostics") }
         button(tr("Обновления приложения","App updates")) { navigate("updates") }
     }
     private fun selectControls(mode: String) {
@@ -671,59 +701,167 @@ class MainActivity : Activity() {
             override fun onOpen(webSocket: okhttp3.WebSocket, response: okhttp3.Response) { webSocket.send(setup) }
             override fun onMessage(webSocket: okhttp3.WebSocket, bytes: okio.ByteString) = onMessage(webSocket,bytes.utf8())
             override fun onMessage(webSocket: okhttp3.WebSocket, text: String) {
-                val response = runCatching { org.json.JSONObject(text) }.getOrNull() ?: return
+                val response = runCatching { org.json.JSONObject(text) }.onFailure { Diagnostics.log(Event.API,"check",it) }.getOrNull() ?: return
                 if (response.has("setupComplete")) finish(webSocket,tr("Ключ и модель приняты Gemini","Gemini accepted the key and model"))
                 response.optJSONObject("error")?.let { finish(webSocket,failure(it.optInt("code"),it.toString())) }
             }
             override fun onClosing(webSocket: okhttp3.WebSocket, code: Int, reason: String) = finish(webSocket,failure(code,reason))
-            override fun onFailure(webSocket: okhttp3.WebSocket, t: Throwable, response: okhttp3.Response?) =
+            override fun onFailure(webSocket: okhttp3.WebSocket, t: Throwable, response: okhttp3.Response?) {
+                if (!done.get()) Diagnostics.log(Event.NETWORK,"check HTTP=${response?.code}",t)
                 finish(webSocket,if (response?.code == 400) describe(State.KEY) else failure(response?.code ?: 0,""))
+            }
         })
         handler.postDelayed({ finish(ws,error) },18000)
     }
 
+    private var refreshLog: (() -> Unit)? = null
+    private var reportStatus: TextView? = null
+    private val logHandler = Handler(Looper.getMainLooper())
+    private val logTick = object : Runnable {
+        override fun run() {
+            refreshLog?.invoke() ?: return
+            logHandler.postDelayed(this,2500)
+        }
+    }
+    private fun reportResult(result: String) {
+        val label = reportStatus
+        if (label == null || isDestroyed || isFinishing || label.text == result) message(result)
+        else label.text = result
+    }
+    private fun reportFailed(t: Throwable) {
+        Diagnostics.log(Event.IO,"report",t)
+        reportResult(tr("Не удалось подготовить файл диагностики","Could not prepare the diagnostic file"))
+    }
+    private fun exportReport(uri: Uri?) {
+        reportResult(tr("Подготовка отчёта…","Preparing report…"))
+        Diagnostics.export(uri) { result ->
+            runOnUiThread {
+                result.onSuccess { file ->
+                    if (uri != null) reportResult(tr("Файл диагностики сохранён","Diagnostic file saved"))
+                    else if (!isDestroyed && !isFinishing) runCatching {
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_STREAM,file)
+                            clipData = ClipData.newRawUri("Diagnostics",file)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        startActivity(Intent.createChooser(send,tr("Поделиться файлом диагностики","Share diagnostic file")))
+                        reportStatus?.text = ""
+                    }.onFailure(::reportFailed)
+                }.onFailure { reportFailed(it) }
+            }
+        }
+    }
+    private fun diagnostics() {
+        card()
+        toggle(tr("Запись диагностики","Record diagnostics"),"diagnostics",true) {
+            Diagnostics.enabled = prefs.getBoolean("diagnostics",true)
+            refreshLog?.invoke()
+        }
+        val stats = line("")
+        line(tr("Журнал хранится на устройстве, до 2 МБ. Отчёт содержит параметры устройства и звука без записи речи и ключа.",
+            "Up to 2 MB are kept on this device. Reports include device and audio settings without speech recordings or the key."),14)
+        card()
+        button(tr("Сохранить файл диагностики","Save diagnostic file"),true) {
+            runCatching {
+                startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TITLE,Diagnostics.filename())
+                },6)
+            }.onFailure(::reportFailed)
+        }
+        button(tr("Поделиться файлом диагностики","Share diagnostic file")) { exportReport(null) }
+        val clearLabel = tr("Очистить диагностику","Clear diagnostics")
+        button(clearLabel) {
+            AlertDialog.Builder(this).setTitle(clearLabel)
+                .setMessage(tr("Удалить все события и временный файл? Сохранённые вами копии останутся.",
+                    "Delete all events and the temporary report? Copies you saved will remain."))
+                .setNegativeButton(android.R.string.cancel,null)
+                .setPositiveButton(tr("Очистить","Clear")) { _,_ ->
+                    Diagnostics.clear { ok -> runOnUiThread {
+                        refreshLog?.invoke()
+                        reportResult(if (ok) tr("Диагностика очищена","Diagnostics cleared")
+                            else tr("Не удалось очистить журнал","Could not clear the log"))
+                    } }
+                }.show()
+        }.setTextColor(colors.danger)
+        reportStatus = line("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        line(tr("Последние события","Recent events"),20,true)
+        var shown = 5
+        val rows = mutableListOf<TextView>()
+        var history = emptyList<Entry>()
+        lateinit var more: Button
+        fun renderHistory() {
+            val items = history.take(shown)
+            while (rows.size < maxOf(1,items.size)) rows.add(line("",14))
+            rows.forEachIndexed { i, row ->
+                val item = items.getOrNull(i)
+                row.visibility = if (item != null || i == 0) View.VISIBLE else View.GONE
+                if (row.visibility == View.VISIBLE) {
+                    row.update(item?.render(ru,true) ?: tr("Событий пока нет","No events yet"))
+                    row.setTextColor(if (item?.event?.error == true) colors.danger else colors.muted)
+                }
+            }
+            more.visibility = if (history.size>5) View.VISIBLE else View.GONE
+            more.update(if (shown == 5) tr("Показать все последние события","Show all recent events")
+                else tr("Показать только пять","Show only five"))
+        }
+        more = button("") { shown = if (shown == 5) 40 else 5; renderHistory() }
+        val list = column
+        var reading = false
+        refreshLog = {
+            if (!reading) {
+                reading = true
+                Diagnostics.stats { log -> runOnUiThread {
+                    reading = false
+                    if (page != "diagnostics" || list !== column || isDestroyed) return@runOnUiThread
+                    val state = when {
+                        Diagnostics.fault || log == null -> tr("Ошибка журнала","Log unavailable")
+                        Diagnostics.enabled -> tr("Запись включена","Recording on")
+                        else -> tr("Запись выключена","Recording off")
+                    }
+                    if (log == null) stats.update(state) else {
+                        val last = log.recent.firstOrNull()?.time ?: "—"
+                        stats.update("$state · ${sizeText(log.bytes,ru)}\n" +
+                            tr("Событий ${log.count} · Ошибок ${log.errors}\nПоследняя запись $last",
+                                "Events ${log.count} · Errors ${log.errors}\nLast entry $last"))
+                        if (rows.isEmpty() || log.recent != history) {
+                            history = log.recent
+                            renderHistory()
+                        }
+                    }
+                } }
+            }
+        }
+        logTick.run()
+    }
+
     private fun updateScreen() {
-        line(tr("Установленная версия","Installed version")+" · "+BuildConfig.VERSION_NAME)
-        val state = line("")
-        val details = line("")
-        val check = button(tr("Проверить обновления","Check for updates"),true) { Updates.check(this) }
-        val action = button("") {
-            if (Updates.active != null) Updates.fromNotice(this)
-            else Updates.display(UpdateWindow.OFFER)
+        toggle(tr("Автоматически проверять обновления","Automatically check for updates"),AUTO_CHECK) {
+            updateUi.automaticChanged()
         }
-        val cancel = button(tr("Отменить загрузку","Cancel download")) { Updates.active?.cancel() }
-        val saved = button(tr("Установить скачанное обновление","Install downloaded update")) {
-            if (savedUpdate != null) Updates.display(UpdateWindow.SAVED)
-            else message(tr("Сохранённых обновлений для установки нет","No saved update to install"))
-        }
+        line(tr("При входе и раз в минуту, пока Live Переводчик открыт. Уже найденная новая версия показывается сразу.",
+            "On entry and every minute while Live Translator is open. Previously found updates appear immediately."))
+        button(tr("Уведомления фоновой загрузки","Background download notifications")) { updateUi.notificationSettings() }
+        card()
+        val check = button(tr("Проверить обновления","Check for updates")) { Updates.check(this) }
+        line(tr("Узнать, опубликована ли новая версия Live Переводчика","Find out if a new version of Live Translator is available"))
+        val saved = button(tr("Установить скачанное обновление","Install downloaded update")) { updateUi.installSaved() }
+        line(tr("Повторить установку проверенного APK из $UPDATE_FOLDER","Retry installing the verified APK from $UPDATE_FOLDER"))
         button(tr("Открыть папку обновлений","Open updates folder")) { UpdateFiles.open(this) }
-        line(tr("Проверенные APK остаются в папке","Verified APKs stay in")+" "+UPDATE_FOLDER)
-        line(tr("Автоматическая проверка","Automatic checks"),20,true)
-        toggle(tr("Проверять раз в сутки","Check daily"),"auto",true) {
-            if (prefs.getBoolean("auto",true)) Updates.schedule(this)
-        }
-        toggle(tr("Дополнительно проверять при входе и каждую минуту в приложении",
-            "Also check on entry and every minute while open"),"frequent") { updateUi.polling() }
-        button(tr("Уведомления фоновой загрузки","Background download notifications")) {
-            updateUi.notificationSettings()
-        }
+        line(tr("$UPDATE_FOLDER. APK остаются после установки. Их можно удалить самостоятельно.",
+            "$UPDATE_FOLDER. APK files remain after installation. You can delete them yourself."))
+        card()
+        line(tr("Установленная версия","Installed version")+" · "+BuildConfig.VERSION_NAME,17).setTextColor(colors.ink)
+        line(tr("Обновления скачиваются только с вашего согласия","Updates are downloaded only with your consent"))
+        val status = line("")
         updateRender = {
-            val info = Updates.available
-            val current = Updates.active
-            val text = if (current == null) Updates.status else Updates.phase
-            state.accessibilityLiveRegion = if (current == null && Updates.window == UpdateWindow.NONE)
-                View.ACCESSIBILITY_LIVE_REGION_POLITE else View.ACCESSIBILITY_LIVE_REGION_NONE
-            state.update(text)
-            state.visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
-            details.update(info?.let { updateUi.description(it) }.orEmpty())
-            details.visibility = if (info == null || current != null) View.GONE else View.VISIBLE
-            check.isEnabled = (!Updates.busy || Updates.checking) && current == null
-            action.update(if (current != null) tr("Показать ход загрузки","Show download progress")
-                else tr("Посмотреть обновление","View update"))
-            action.visibility = if (info != null || current != null) View.VISIBLE else View.GONE
-            action.isEnabled = !Updates.busy
-            cancel.visibility = if (current != null) View.VISIBLE else View.GONE
-            saved.isEnabled = !Updates.busy && current == null
+            check.isEnabled = !Updates.busy || Updates.checking
+            saved.isEnabled = check.isEnabled && Updates.active == null
+            val installing = Updates.busy && !Updates.checking && Updates.window == UpdateWindow.NONE
+            status.visibility = if (installing) View.VISIBLE else View.GONE
+            if (installing) status.update(Updates.status)
         }
         updateRender?.invoke()
     }

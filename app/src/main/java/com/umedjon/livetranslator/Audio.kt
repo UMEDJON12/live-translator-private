@@ -26,14 +26,14 @@ fun excluded(c: Context): Set<Int> {
     val names = Settings.Secure.getString(c.contentResolver,Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
         .orEmpty().split(':').map { it.substringBefore('/') } +
         Settings.Secure.getString(c.contentResolver,Settings.Secure.TTS_DEFAULT_SYNTH).orEmpty()
-    names.filter { it.isNotEmpty() }.forEach { name -> runCatching { ids.add(pm.getPackageUid(name,0)) } }
+    names.filter { it.isNotEmpty() }.forEach { name -> runCatching { ids.add(pm.getPackageUid(name,0)) }.onFailure { Diagnostics.log(Event.AUDIO,"excludeUid",it) } }
     return ids
 }
 
 class MediaInput(private val c: Context, projection: MediaProjection, private val failure: ()->Unit) {
     val excludedIds = excluded(c)
     private class Route(val session: Session) {
-        val gate = VoiceGate()
+        val gate = VoiceGate { session.push(it,true) }
         var silent = 0
         var warned = false
     }
@@ -48,11 +48,18 @@ class MediaInput(private val c: Context, projection: MediaProjection, private va
         if (token == null || token !== route) return
         val session = token.session
         val sound = token.gate.accept(frame,{
-            if (c.prefs.getBoolean("autoReset",true)) session.reset()
+            if (c.prefs.getBoolean("autoReset",true)) {
+                Diagnostics.log(Event.AUTO,"autoReset silenceMs>=2400")
+                session.reset()
+            }
         },session::push)
         token.silent = if (sound) 0 else token.silent+1
         val warning = token.silent >= 100 && manager.isMusicActive
-        if (warning != token.warned) { token.warned = warning; session.blocked(warning) }
+        if (warning != token.warned) {
+            Diagnostics.log(Event.BLOCK,"BLOCKED=$warning silentMs=${token.silent*100L} isMusicActive=${manager.isMusicActive}")
+            token.warned = warning
+            session.blocked(warning)
+        }
     }
     private val capture = AudioPlaybackCaptureConfiguration.Builder(projection)
         .addMatchingUsage(AudioAttributes.USAGE_MEDIA).apply { excludedIds.forEach { excludeUid(it) } }.build()
@@ -65,6 +72,7 @@ class MediaInput(private val c: Context, projection: MediaProjection, private va
     fun start() {
         recorder.startRecording()
         check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+        Diagnostics.log(Event.INPUT,"AudioRecord USAGE_MEDIA Hz=${recorder.sampleRate} bufferFrames=${recorder.bufferSizeInFrames} excludedUID=${excludedIds.size}")
         thread(name="MediaOnly") {
             try {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
@@ -75,18 +83,19 @@ class MediaInput(private val c: Context, projection: MediaProjection, private va
                     var at = 0
                     while (at < frame.size && !closed) {
                         val n = recorder.read(frame,at,frame.size-at,AudioRecord.READ_BLOCKING)
+                        if (n <= 0 && !closed) Diagnostics.log(Event.AUDIO,"read=$n")
                         check(n>0)
                         at += n
                     }
                     if (closed) break
                     accept(frame,manager,token)
                 }
-            } catch (_: Exception) { if (!closed) failure() }
+            } catch (e: Exception) { if (!closed) { Diagnostics.log(Event.AUDIO,"MediaOnly",e); failure() } }
         }
     }
     fun close() {
         closed = true
-        runCatching { recorder.stop() }
+        runCatching { recorder.stop() }.onFailure { Diagnostics.log(Event.AUDIO,"AudioRecord.stop",it) }
         recorder.release()
     }
 }
@@ -120,7 +129,7 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
         .setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_NONE).build()
     private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-        .setAudioAttributes(attrs).setOnAudioFocusChangeListener { }.build()
+        .setAudioAttributes(attrs).setOnAudioFocusChangeListener { Diagnostics.log(Event.FOCUS,"onAudioFocusChange=$it") }.build()
     // Serialize non-blocking writes and flush. Nothing dequeued can escape a reset.
     private val lock = Object()
     private var stream = Playout()
@@ -139,6 +148,15 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
     private var progress = PlaybackProgress()
     private var drained: (() -> Unit)? = null
     private var playing = false
+    private var lastUnderruns = 0
+    private var checkAt = 0L
+    private var peakMs = 0L
+    private var focusResult = -1
+
+    private fun peak() {
+        if (peakMs > 0) Diagnostics.log(Event.PEAK,"peakMs=$peakMs")
+        peakMs = 0L
+    }
 
     init {
         thread(name="TranslatedPCM") {
@@ -153,13 +171,15 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
                     .setTransferMode(AudioTrack.MODE_STREAM).build()
                 synchronized(lock) {
                     track = player
+                    Diagnostics.log(Event.OUTPUT,"AudioTrack bufferSizeInFrames=${player.bufferSizeInFrames} usage=${attrs.usage} contentType=${attrs.contentType} allowedCapturePolicy=${attrs.allowedCapturePolicy} base=${c.speechSpeed} auto=${c.autoSpeed}")
                     if (Build.VERSION.SDK_INT >= 31) player.setStartThresholdInFrames(1)
                     while (!closed) {
                         val waitMs = pump(player)
                         if (waitMs > 0) lock.wait(waitMs)
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Diagnostics.log(Event.AUDIO,"TranslatedPCM",e)
                 if (synchronized(lock) { !closed }) failure()
             } finally {
                 synchronized(lock) {
@@ -173,6 +193,9 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
 
     private fun releaseFocus() {
         if (held) runCatching { manager.abandonAudioFocusRequest(focus) }
+            .onSuccess { Diagnostics.log(Event.FOCUS,"abandonAudioFocusRequest=$it") }
+            .onFailure { Diagnostics.log(Event.AUDIO,"abandonAudioFocusRequest",it) }
+        focusResult = -1
         held = false
     }
 
@@ -185,6 +208,18 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
         val inTrack = (written - played).coerceAtLeast(0)
         val unwritten = pending?.let { (it.size-offset)/2 } ?: 0
         val backlogMs = (inTrack + unwritten + stream.queuedFrames) / 24
+        peakMs = maxOf(peakMs,backlogMs)
+        if (Diagnostics.enabled && now >= checkAt) {
+            checkAt = now + 100
+            val underruns = try { player.underrunCount } catch (e: RuntimeException) {
+                Diagnostics.log(Event.AUDIO,"getUnderrunCount",e)
+                checkAt = Long.MAX_VALUE
+                lastUnderruns
+            }
+            if (underruns > lastUnderruns)
+                Diagnostics.log(Event.STARVED,"underrun=${underruns-lastUnderruns} total=$underruns backlogMs=$backlogMs")
+            lastUnderruns = underruns
+        }
         speed.update(now,backlogMs,c.speechSpeed,c.autoSpeed)
         if (pending == null) {
             val buffered = if (playing && Build.VERSION.SDK_INT >= 31) speed.bufferedMs(inTrack) else null
@@ -213,7 +248,11 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
                 return 500
             }
             if (!playing) return 500
-            if (emptySince < 0) emptySince = now
+            if (emptySince < 0) {
+                emptySince = now
+                if (!complete) Diagnostics.log(Event.STARVED,"empty waitingForTurn=true")
+                peak()
+            }
             if (now-emptySince < 500) return 20
             releaseFocus()
             if (!complete) return 500
@@ -226,9 +265,16 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
             return 500
         }
         if (part.isEmpty()) { pending = null; return 0 }
+        if (emptySince >= 0) Diagnostics.log(Event.REFILL,"gapMs=${now-emptySince} backlogMs=$backlogMs")
         emptySince = -1
-        if (duck && !held) held = manager.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        if (duck && !held) {
+            val result = manager.requestAudioFocus(focus)
+            if (focusResult != result) Diagnostics.log(Event.FOCUS,"requestAudioFocus=$result")
+            focusResult = result
+            held = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }
         val count = player.write(part,offset,part.size-offset,AudioTrack.WRITE_NON_BLOCKING)
+        if (count < 0) Diagnostics.log(Event.AUDIO,"write=$count")
         check(count >= 0)
         if (count == 0) return 5
         if (!playing) { player.play(); playing = true }
@@ -241,13 +287,22 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
     fun play(bytes: ByteArray) = synchronized(lock) {
         if (!closed) {
             val now = SystemClock.elapsedRealtime()
+            val before = stream.dropped
             for (i in bytes.indices step 4800)
                 stream.add(bytes.copyOfRange(i,minOf(i+4800,bytes.size)),now)
+            peakMs = maxOf(peakMs,stream.queuedFrames / 24L)
+            if (stream.dropped > before) Diagnostics.log(Event.DROPPED,"dropped=${stream.dropped-before} total=${stream.dropped}")
             lock.notifyAll()
         }
     }
     fun endPhrase() = synchronized(lock) {
-        if (!closed) { stream.add(ByteArray(0),SystemClock.elapsedRealtime()); lock.notifyAll() }
+        if (!closed) {
+            val before = stream.dropped
+            stream.add(ByteArray(0),SystemClock.elapsedRealtime())
+            if (stream.dropped > before) Diagnostics.log(Event.DROPPED,"dropped=1 total=${stream.dropped}")
+            peak()
+            lock.notifyAll()
+        }
     }
     fun wake() = synchronized(lock) { lock.notifyAll() }
     fun whenDrained(callback: () -> Unit) = synchronized(lock) {
@@ -257,13 +312,14 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
     private fun clear() {
         drained = null
         progress = PlaybackProgress()
+        peak()
         stream = Playout()
         pending = null
         offset = 0
         written = 0
         emptySince = -1
         playing = false
-        runCatching { track?.pause(); track?.flush() }
+        runCatching { track?.pause(); track?.flush() }.onFailure { Diagnostics.log(Event.AUDIO,"flush",it) }
         releaseFocus()
         lock.notifyAll()
     }

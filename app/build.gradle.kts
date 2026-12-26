@@ -6,8 +6,8 @@ android {
         applicationId = "com.umedjon.livetranslator"
         minSdk = 29
         targetSdk = 37
-        versionCode = 6
-        versionName = "1.2.0"
+        versionCode = 7
+        versionName = "1.3.0"
     }
     signingConfigs {
         create("production") {
@@ -32,6 +32,7 @@ android {
     }
 }
 dependencies {
+    implementation("androidx.core:core:1.16.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.android.tools.build:apksig:9.2.1")
     testImplementation("junit:junit:4.13.2")

@@ -62,7 +62,31 @@ class Session(private val c: Context, private val secret: String, private val st
     private val setup = GoogleLive.setup(c.modelId,c.target,c.prefs.getBoolean("echo",false),c.voiceId)
     private var current: WebSocket? = null
     @Volatile private var draining: WebSocket? = null
-    private val pending = ArrayDeque<String>()
+    private data class Packet(val text: String, val preRoll: Boolean = false)
+    private val pending = ArrayDeque<Packet>()
+    private class Metrics(val start: Long) {
+        val turn = TurnTiming()
+        var open = start
+        var queueBucket = 0
+    }
+    private var metrics = Metrics(0)
+    private var retired: Metrics? = null
+    private var drainingSince = 0L
+    private fun send(ws: WebSocket, packet: Packet): Boolean {
+        val ok = ws.send(packet.text)
+        if (packet.text == GoogleLive.end) Diagnostics.log(Event.END,"audioStreamEnd sent=$ok")
+        if (ok) metrics.turn.sent(SystemClock.elapsedRealtime(),packet.text == GoogleLive.end,packet.preRoll)
+        else Diagnostics.log(Event.NETWORK,"send=false")
+        return ok
+    }
+    private fun queueSize(ws: WebSocket): Long {
+        val size = ws.queueSize()
+        val bucket = (size/16000).toInt()
+        if (bucket != metrics.queueBucket || size > 256000)
+            Diagnostics.log(Event.BACKLOG,"queueSize=$size")
+        metrics.queueBucket = bucket
+        return size
+    }
     private val deferred = ArrayDeque<ByteArray>()
     private var ready = false
     private var closed = false
@@ -81,19 +105,19 @@ class Session(private val c: Context, private val secret: String, private val st
         if (!closed && !paused && current == null && SystemClock.elapsedRealtime() >= retryAt) connect()
     }
 
-    @Synchronized fun pause(done: () -> Unit) {
+    @Synchronized fun pause(done: (Boolean) -> Unit) {
         if (closed || paused) return
         paused = true
         main.removeCallbacksAndMessages(null)
-        main.postDelayed(done,4000)
+        main.postDelayed({ done(true) },4000)
         val ws = current
         if (ws != null && turn.end()) {
             // A connection still negotiating must send its queued audio before the end marker.
-            if (!ready) pending.addLast(GoogleLive.end)
-            else if (!ws.send(GoogleLive.end)) failed(ws,State.RETRY)
+            if (!ready) pending.addLast(Packet(GoogleLive.end))
+            else if (!send(ws,Packet(GoogleLive.end))) failed(ws,State.RETRY)
         }
         if (ws == null) turn.reset()
-        speaker.whenDrained { main.post(done) }
+        speaker.whenDrained { main.post { done(false) } }
     }
 
     @Synchronized fun reset() {
@@ -124,7 +148,8 @@ class Session(private val c: Context, private val secret: String, private val st
         if (!value && previous == State.BLOCKED) show(if (ready && active) State.LIVE else State.WAITING)
     }
 
-    @Synchronized fun push(frame: ByteArray?) {
+    fun push(frame: ByteArray?) = push(frame,false)
+    @Synchronized fun push(frame: ByteArray?, preRoll: Boolean) {
         if (closed || paused) return
         if (current == null && frame == null && pending.isEmpty()) return
         if (previous == State.QUOTA && SystemClock.elapsedRealtime() < retryAt) return
@@ -133,26 +158,33 @@ class Session(private val c: Context, private val secret: String, private val st
             active = true
             if (ready) show(State.LIVE)
         }
-        val text = frame?.let(GoogleLive::frame) ?: GoogleLive.end
+        val packet = Packet(frame?.let(GoogleLive::frame) ?: GoogleLive.end,preRoll)
         if (ready) {
             val ws = current ?: return
-            if (ws.queueSize() > 256000 || !ws.send(text)) failed(ws,State.RETRY)
+            if (queueSize(ws) > 256000 || !send(ws,packet)) failed(ws,State.RETRY)
             return
         }
-        if (pending.size >= 45) pending.removeFirst()
-        pending.addLast(text)
+        if (pending.size >= 45) {
+            pending.removeFirst()
+            Diagnostics.log(Event.NETWORK,"pending=45 dropped=1")
+        }
+        pending.addLast(packet)
         if (current == null) start()
     }
 
     private fun connect() {
         show(State.CONNECTING)
+        metrics = Metrics(SystemClock.elapsedRealtime())
+        Diagnostics.log(Event.CONNECT,"WebSocket")
         val ws = GoogleLive.http.newWebSocket(GoogleLive.request(secret),listener)
         current = ws
-        main.postDelayed({ synchronized(this) { if (!ready && current === ws) failed(ws, State.RETRY) } },15000)
+        main.postDelayed({ synchronized(this) { if (!ready && current === ws) { Diagnostics.log(Event.NETWORK,"setupTimeoutMs=15000"); failed(ws, State.RETRY) } } },15000)
     }
 
     private fun finishDrain() {
         val old = draining ?: return
+        Diagnostics.log(Event.DRAIN,"drainingMs=${SystemClock.elapsedRealtime()-drainingSince} deferred=${deferred.size}")
+        retired = null
         old.close(1000,null)
         speaker.endPhrase()
         while (deferred.isNotEmpty()) {
@@ -183,6 +215,7 @@ class Session(private val c: Context, private val secret: String, private val st
             State.WAITING -> retryAt = 0L
             else -> {
                 val delay = cooldown(failures++,kind == State.QUOTA)
+                Diagnostics.log(Event.COOLDOWN,"kind=$kind cooldownMs=$delay attempt=$failures")
                 retryAt = SystemClock.elapsedRealtime() + delay
                 main.postDelayed({ synchronized(this) { if (previous == kind) start() } },delay)
             }
@@ -193,16 +226,28 @@ class Session(private val c: Context, private val secret: String, private val st
     @Synchronized private fun receive(ws: WebSocket, text: String) {
         if (closed || (ws !== current && ws !== draining)) return
         if (paused && ws === current && !turn.waiting) return
+        val now = SystemClock.elapsedRealtime()
+        val clock = if (ws === current) metrics else retired ?: return
         try {
             val data = JSONObject(text)
-            data.optJSONObject("error")?.let { failed(ws,failureKind(it.optInt("code"),it.toString())); return }
+            data.optJSONObject("error")?.let {
+                val kind = failureKind(it.optInt("code"),it.toString())
+                Diagnostics.log(Event.API,"code=${it.optInt("code")} kind=$kind")
+                failed(ws,kind)
+                return
+            }
             if (ws === current && data.has("setupComplete")) {
+                Diagnostics.log(Event.READY,"setupComplete ms=${now-clock.open} totalMs=${now-clock.start} pending=${pending.size}")
                 ready = true
                 show(if (active || pending.isNotEmpty()) State.LIVE else State.WAITING)
-                while (pending.isNotEmpty()) if (!ws.send(pending.removeFirst())) { failed(ws,State.RETRY); return }
+                while (pending.isNotEmpty()) if (!send(ws,pending.removeFirst())) { failed(ws,State.RETRY); return }
                 if (!paused) main.postDelayed({ synchronized(this) { if (current === ws) failures = 0 } },90000)
             }
             GoogleLive.audio(data) {
+                clock.turn.audio(now) { event, delay ->
+                    val metric = if (event == Event.FIRST) "TTFA" else "jitter"
+                    Diagnostics.log(event,"${metric}Ms=$delay draining=${ws === draining} queueSize=${ws.queueSize()}")
+                }
                 if (ws === current) turn.audio()
                 if (ws === current && draining != null) {
                     if (deferred.size >= 50) finishDrain()
@@ -210,6 +255,8 @@ class Session(private val c: Context, private val secret: String, private val st
                 } else speaker.play(it)
             }
             if (data.optJSONObject("serverContent")?.optBoolean("turnComplete") == true) {
+                clock.turn.complete()
+                Diagnostics.log(Event.TURN,"turnComplete draining=${ws === draining}")
                 if (ws === draining) finishDrain()
                 else {
                     if (draining == null) speaker.endPhrase() else deferred.addLast(ByteArray(0))
@@ -219,27 +266,41 @@ class Session(private val c: Context, private val secret: String, private val st
             }
             if (!paused && ws === current && data.has("goAway")) {
                 finishDrain()
-                if (turn.end()) ws.send(GoogleLive.end)
+                Diagnostics.log(Event.AWAY,"goAway")
+                if (turn.end()) send(ws,Packet(GoogleLive.end))
+                retired = metrics
+                drainingSince = now
                 draining = ws
                 turn.reset()
                 ready = false
                 connect()
                 main.postDelayed({ synchronized(this) { if (ws === draining) finishDrain() } },3500)
             }
-        } catch (_: Exception) { failed(ws,State.RETRY) }
+        } catch (e: Exception) { Diagnostics.log(Event.API,"receive",e); failed(ws,State.RETRY) }
     }
 
     private val listener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
-            synchronized(this@Session) { if (webSocket === current && !closed) webSocket.send(setup) else webSocket.cancel() }
+            synchronized(this@Session) {
+                if (webSocket === current && !closed) {
+                    metrics.open = SystemClock.elapsedRealtime()
+                    Diagnostics.log(Event.OPEN,"onOpen ms=${metrics.open-metrics.start} HTTP=${response.code}")
+                    if (!webSocket.send(setup)) Diagnostics.log(Event.NETWORK,"setup send=false")
+                } else webSocket.cancel()
+            }
         }
         override fun onMessage(webSocket: WebSocket, text: String) = receive(webSocket,text)
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) = receive(webSocket,bytes.utf8())
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            Diagnostics.log(Event.CLOSING,"onClosing code=$code reason=${SafeLog.reason(reason)} kind=${failureKind(code,reason)}")
             webSocket.close(1000,null)
             failed(webSocket,failureKind(code,reason))
         }
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            synchronized(this@Session) {
+                if (!closed && (webSocket === current || webSocket === draining))
+                    Diagnostics.log(Event.NETWORK,"onFailure HTTP=${response?.code ?: 0}",t)
+            }
             failed(webSocket,if (response?.code == 400) State.KEY else failureKind(response?.code ?: 0,""))
         }
     }

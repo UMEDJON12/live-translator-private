@@ -29,6 +29,10 @@ fun Context.dp(value: Int) = (resources.displayMetrics.density*value+0.5f).toInt
 object Control {
     var live: LiveService? = null
     var state = State.STOPPED
+        set(value) {
+            if (value != field) Diagnostics.log(Event.STATE,"$field -> $value")
+            field = value
+        }
     var render: (() -> Unit)? = null
     val running get() = live != null
     fun update(c: Context, state: State) {
@@ -71,13 +75,14 @@ class LiveService : Service() {
     private var projection: MediaProjection? = null
     private var session: Session? = null
     private var tail: Session? = null
+    private var tailAt = 0L
     val canReset get() = session != null || tail != null
     private var input: MediaInput? = null
     private var generation = 0
     private var bubble: LinearLayout? = null
     private val windows by lazy { getSystemService(WindowManager::class.java)!! }
     private val revocation = object : MediaProjection.Callback() {
-        override fun onStop() { if (projection != null) stop() }
+        override fun onStop() { if (projection != null) { Diagnostics.log(Event.REVOKED,"MediaProjection.onStop"); stop() } }
     }
     private val accessObserver = object : ContentObserver(main) {
         override fun onChange(selfChange: Boolean) {
@@ -95,15 +100,17 @@ class LiveService : Service() {
                     val consent = intent.getParcelableExtra<Intent>("consent") ?: error("Consent missing")
                     Control.live = this
                     Control.state = State.WAITING
+                    Diagnostics.log(Event.FOREGROUND,"startForeground")
                     startForeground(19,Control.notification(this),ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
                     val mp = getSystemService(MediaProjectionManager::class.java)!!
                         .getMediaProjection(Activity.RESULT_OK,consent) ?: error("Projection unavailable")
+                    Diagnostics.log(Event.PROJECTION,"startForeground=true MediaProjection=true")
                     projection = mp
                     mp.registerCallback(revocation,main)
                     for (name in listOf(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,Settings.Secure.TTS_DEFAULT_SYNTH))
                         contentResolver.registerContentObserver(Settings.Secure.getUriFor(name),false,accessObserver)
                     begin()
-                } catch (_: Exception) { stop(State.DENIED) }
+                } catch (e: Exception) { Diagnostics.log(Event.SERVICE,"startForeground",e); stop(State.DENIED) }
             }
             "reset" -> reset()
             "pause" -> if (session != null) toggle()
@@ -120,6 +127,7 @@ class LiveService : Service() {
         val key = Vault.read(this)
         if (key.isEmpty()) { stop(State.KEY); return }
         val id = ++generation
+        Diagnostics.log(Event.BEGIN,"generation=$id captureReuse=${input!=null}")
         fun fail(state: State) { main.post { if (id == generation) stop(state) } }
         try {
             val s = Session(this,key,{ state -> main.post { if (id == generation) Control.update(this,state) } },::fail)
@@ -133,9 +141,10 @@ class LiveService : Service() {
                 capture.attach(s)
                 capture.start()
             } else input?.attach(s)
-        } catch (_: Exception) { stop(State.AUDIO) }
+        } catch (e: Exception) { Diagnostics.log(Event.SERVICE,"begin",e); stop(State.AUDIO) }
     }
-    private fun cancelTail() {
+    private fun cancelTail(reason: String = "interrupted") {
+        if (tail != null) Diagnostics.log(Event.TAIL,"tailMs=${SystemClock.elapsedRealtime()-tailAt} reason=$reason")
         tail?.close()
         tail = null
     }
@@ -147,6 +156,7 @@ class LiveService : Service() {
         session = null
     }
     fun reset() {
+        Diagnostics.log(Event.RESET,"reset tail=${tail!=null}")
         if (tail != null) {
             cancelTail()
             Control.update(this,State.PAUSED)
@@ -159,9 +169,14 @@ class LiveService : Service() {
         generation++
         session = null
         tail = old
-        old.pause {
+        tailAt = SystemClock.elapsedRealtime()
+        Diagnostics.log(Event.PAUSE,"tailLimitMs=4000")
+        old.pause { timeout ->
             // Runs on main. A resume, reset or stop may have retired this session already.
-            if (tail === old) reset()
+            if (tail === old) {
+                cancelTail(if (timeout) "timeout" else "drained")
+                Control.update(this,State.PAUSED)
+            }
         }
         Control.update(this,State.PAUSED)
     }
@@ -176,7 +191,7 @@ class LiveService : Service() {
         val old = projection
         projection = null
         old?.unregisterCallback(revocation)
-        runCatching { old?.stop() }
+        runCatching { old?.stop() }.onFailure { Diagnostics.log(Event.SERVICE,"projection.stop",it) }
         removeBubble()
         if (Control.live === this) Control.live = null
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -228,6 +243,7 @@ class LiveService : Service() {
                 }
             },LinearLayout.LayoutParams(-1,-2).apply { topMargin = dp(3) })
             runCatching { windows.addView(panel,params); bubble = panel }.onFailure {
+                Diagnostics.log(Event.SERVICE,"overlay",it)
                 save("controls","panel")
                 notifications.notify(19,Control.notification(this))
             }
@@ -266,7 +282,7 @@ class LiveService : Service() {
         }
     }
     private fun removeBubble() {
-        bubble?.let { runCatching { windows.removeViewImmediate(it) } }
+        bubble?.let { runCatching { windows.removeViewImmediate(it) }.onFailure { e -> Diagnostics.log(Event.SERVICE,"removeView",e) } }
         bubble = null
     }
     override fun onDestroy() {

@@ -16,18 +16,33 @@ const val MAX_APK = 128L * 1024 * 1024
 
 fun trusted(url: HttpUrl, redirect: Boolean = false): Boolean {
     if (!url.isHttps || url.port != 443 || url.username.isNotEmpty() || url.password.isNotEmpty()) return false
+    if (url.fragment != null) return false
+    if (url.toString().substringBefore('?') == STABLE && url.queryParameterNames == setOf("check") &&
+        url.querySize == 1 && url.queryParameter("check")?.toLongOrNull() != null) return true
     if (redirect && url.host in setOf("release-assets.githubusercontent.com","objects.githubusercontent.com")) return true
     return url.toString().startsWith(REPO+"download/") || url.toString() == CHANNEL_FILE
 }
 
+internal fun validateStable(json: String) {
+    val obj = JSONObject(json)
+    require(obj.getBoolean("ready") && obj.getString("publishedAt").isNotBlank())
+    require(obj.getString("tagName") == "v"+obj.getString("versionName"))
+    require(obj.getString("packageName") == BuildConfig.APPLICATION_ID)
+    require(obj.has("certificateSha256") && obj.getLong("size") > 0)
+    Update.parse(json,BuildConfig.APPLICATION_ID,0,Int.MAX_VALUE)
+}
+
 data class Update(val name: String, val code: Long, val url: String, val hash: String,
-                  val size: Long, val ruNotes: String, val enNotes: String, val json: String) {
+                  val size: Long, val ruNotes: String, val enNotes: String, val json: String, val minSdk: Int = 29) {
     val filename get() = "Live-Translator-$name.apk"
 
     companion object {
         fun parse(json: String, pkg: String, installed: Long, sdk: Int): Update? {
             val obj = JSONObject(json)
             require(obj.getString("packageName") == pkg)
+            if (obj.optBoolean("testOnly",false)) return null
+            if (obj.has("certificateSha256")) require(obj.getString("certificateSha256").equals(
+                "9f84112cff295a42100489801ec07dcb1b7c8e1f754107d846acbcba5f5aec83",true))
             val code = obj.getLong("versionCode")
             if (code <= installed || obj.optInt("minSdk",29) > sdk) return null
             val name = obj.getString("versionName")
@@ -39,7 +54,7 @@ data class Update(val name: String, val code: Long, val url: String, val hash: S
             require(hash.matches(Regex("[0-9a-f]{64}")) && size in 0..MAX_APK)
             val fallback = obj.getString("changelog")
             fun note(lang: String) = obj.optJSONObject("changelogs")?.optString(lang)?.takeIf { it.isNotBlank() } ?: fallback
-            return Update(name,code,url,hash,size,note("ru"),note("en"),json)
+            return Update(name,code,url,hash,size,note("ru"),note("en"),json,obj.optInt("minSdk",29))
         }
     }
 }

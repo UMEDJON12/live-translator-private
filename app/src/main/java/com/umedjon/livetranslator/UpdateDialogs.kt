@@ -22,31 +22,34 @@ class UpdateDialogs(private val a: MainActivity) {
     private var lastQuarter = 0
     private val later get() = a.tr("Позже","Later")
     private val cancel get() = a.tr("Отмена","Cancel")
-    private val install get() = a.tr("Установить","Install")
 
-    fun description(info: Update): String = with(a) {
-        val version = tr("Новая версия","New version")+" "+info.name
-        val size = if (info.size>0) " · "+sizeText(info.size,ru) else ""
-        val notes = if (ru) info.ruNotes else info.enNotes
-        "$version$size\n\n"+tr("Что нового","What's new")+"\n"+notes
-    }
-    private val poll = object : Runnable {
-        override fun run() {
-            if (Updates.foreground && a.prefs.getBoolean("frequent",false)) {
-                if (Updates.window == UpdateWindow.NONE && Updates.active == null && !Updates.busy)
-                    Updates.check(a,true)
-                handler.postDelayed(this,60000)
-            }
+    private val poll = Runnable {
+        if (Updates.foreground && a.prefs.getBoolean(AUTO_CHECK,false)) {
+            if (Updates.window == UpdateWindow.NONE && Updates.active == null && !Updates.busy)
+                Updates.check(a,true)
+            schedule(POLL_MS)
         }
     }
-    fun polling() { handler.removeCallbacks(poll); poll.run() }
+    private fun schedule(delay: Long) {
+        handler.removeCallbacks(poll)
+        if (Updates.foreground && a.prefs.getBoolean(AUTO_CHECK,false)) handler.postDelayed(poll,delay)
+    }
+    fun automaticChanged() {
+        Updates.visit.leave(false)
+        Updates.enter(a)
+        schedule(POLL_MS)
+    }
     fun resume() {
         if (wantsBackground && canHide()) hideTransfer()
         else if (wantsBackground) wantsBackground = false
         if (Updates.active == null && Updates.window != UpdateWindow.DOWNLOAD) Updates.background = false
-        polling()
+        Updates.scheduleNext = ::schedule
+        schedule(POLL_MS)
+        if (Updates.active != null || Updates.window != UpdateWindow.NONE || Updates.busy && !Updates.checking)
+            Updates.visit.enter()
+        else Updates.enter(a)
     }
-    fun pause() { handler.removeCallbacks(poll) }
+    fun pause() { handler.removeCallbacks(poll); Updates.scheduleNext = null }
     fun destroy() { handler.removeCallbacksAndMessages(null); clear() }
     private fun clear() {
         dialog?.dismiss()
@@ -77,6 +80,7 @@ class UpdateDialogs(private val a: MainActivity) {
         }
         wantsBackground = true
         if (Build.VERSION.SDK_INT>=33 && a.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED) {
+            Diagnostics.log(Event.ACCESS,"POST_NOTIFICATIONS")
             a.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS),5)
         } else {
             AlertDialog.Builder(a).setTitle(a.tr("Разрешите уведомления","Allow notifications"))
@@ -93,11 +97,35 @@ class UpdateDialogs(private val a: MainActivity) {
         wantsBackground = false
         Updates.render?.invoke()
     }
+    fun installSaved() {
+        if (a.savedUpdate == null) {
+            close()
+            missingUpdate()
+            return
+        }
+        beginInstall()
+    }
+    private fun missingUpdate() {
+        AlertDialog.Builder(a).setTitle(a.tr("Обновления приложения","App updates"))
+            .setMessage(a.tr("Скачанного обновления пока нет. Нажмите «Проверить обновления».",
+                "No update downloaded yet. Select Check for updates."))
+            .setPositiveButton(android.R.string.ok,null).show()
+    }
     private fun beginInstall() {
         if (Updates.checking) Updates.cancelCheck()
         close()
         if (a.packageManager.canRequestPackageInstalls()) Updates.install(a)
-        else a.startActivityForResult(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+a.packageName)),4)
+        else AlertDialog.Builder(a).setTitle(a.tr("Разрешить установку обновления","Allow update installation"))
+            .setMessage(a.tr("APK сохранён в $UPDATE_FOLDER. Разрешите приложению устанавливать обновления. После возвращения откроется системное окно установки.",
+                "APK saved in $UPDATE_FOLDER. Allow this app to install updates. The system installer will open when you return."))
+            .setPositiveButton(a.tr("Открыть настройки","Open settings")) { _,_ ->
+                runCatching {
+                    a.startActivityForResult(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+a.packageName)),4)
+                }.onFailure {
+                    Diagnostics.log(Event.UPDATE_ERROR,"installPermission",it)
+                    Toast.makeText(a,a.tr("Не удалось открыть настройки","Could not open settings"),Toast.LENGTH_LONG).show()
+                }
+            }.setNegativeButton(later,null).show()
     }
     private fun showDownload(builder: AlertDialog.Builder) = with(a) {
         val colors = Palette(darkMode)
@@ -148,6 +176,13 @@ class UpdateDialogs(private val a: MainActivity) {
     }
     fun refresh() = with(a) {
         if (isFinishing || isDestroyed || !Updates.foreground) return@with
+        if (Updates.window == UpdateWindow.SAVED && !Updates.background) {
+            if (shown == UpdateWindow.SAVED) return@with
+            clear()
+            shown = UpdateWindow.SAVED
+            installSaved()
+            return@with
+        }
         val next = if (Updates.background) UpdateWindow.NONE else Updates.window
         if (shown == next && dialog?.isShowing == true) {
             if (next == UpdateWindow.DOWNLOAD) updateProgress()
@@ -161,25 +196,20 @@ class UpdateDialogs(private val a: MainActivity) {
             UpdateWindow.CHECK -> builder.setMessage(tr("Проверяем наличие новой версии…","Checking for updates…"))
                 .setNegativeButton(cancel) { _,_ -> Updates.cancelCheck() }.setOnCancelListener { Updates.cancelCheck() }
             UpdateWindow.OFFER -> {
-                val info = Updates.available ?: return@with
-                val saved = savedUpdate?.hash == info.hash
+                val info = Updates.offer ?: return@with
+                val saved = savedUpdate?.let { it.hash == info.hash && it.code == info.code } == true
                 val action = when {
                     saved -> tr("Установить скачанное","Install saved APK")
                     partial(info).length()>0 -> tr("Продолжить скачивание","Resume download")
-                    else -> tr("Скачать обновление","Download update")
+                    else -> tr("Скачать обновление","Download update") + if (info.size>0) " (${sizeText(info.size,ru)})" else ""
                 }
-                builder.setTitle(tr("Доступно обновление","Update available")).setMessage(description(info))
-                    .setPositiveButton(action) { _,_ -> if (saved) beginInstall() else Updates.download(a) }
+                builder.setTitle(tr("Доступна новая версия","New version available")+" · "+info.name)
+                    .setMessage(if (ru) info.ruNotes else info.enNotes)
+                    .setPositiveButton(action) { _,_ -> if (saved) installSaved() else Updates.download(a,info) }
                     .setNegativeButton(later) { _,_ -> close() }
             }
             UpdateWindow.DOWNLOAD -> showDownload(builder)
-            UpdateWindow.SAVED -> {
-                val info = savedUpdate ?: return@with
-                builder.setTitle(tr("Обновление скачано","Update downloaded"))
-                    .setMessage(description(info)+"\n\n"+tr("Файл проверен","Verified file")+"\n"+UPDATE_FOLDER)
-                    .setPositiveButton(install) { _,_ -> beginInstall() }
-                    .setNegativeButton(later) { _,_ -> close() }
-            }
+            UpdateWindow.SAVED -> return@with
             UpdateWindow.RETRY -> builder.setTitle(tr("Не удалось завершить обновление","Update failed"))
                 .setMessage(Updates.status).setPositiveButton(tr("Повторить","Retry")) { _,_ -> Updates.download(a) }
                 .setNegativeButton(cancel) { _,_ -> close() }

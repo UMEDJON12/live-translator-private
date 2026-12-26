@@ -4,6 +4,7 @@ import kotlin.math.abs
 
 // One controller per AudioTrack. All access is serialized with writes and flushes.
 internal class PlaybackSpeed(private val setSpeed: (Float) -> Unit) {
+    private var depthMs = 0L
     private var base = 1f
     private var automatic = true
     private var steps = 0
@@ -24,6 +25,7 @@ internal class PlaybackSpeed(private val setSpeed: (Float) -> Unit) {
     // Use unplayed PCM time, independent of rate, so accelerating doesn't itself
     // move the queue below the return threshold. Each step has 300 ms hysteresis.
     fun update(now: Long, backlogMs: Long, baseSpeed: Float, auto: Boolean) {
+        depthMs = backlogMs
         if (baseSpeed != base || auto != automatic) {
             reset(baseSpeed,auto)
             nextChange = now + 100
@@ -53,11 +55,11 @@ internal class PlaybackSpeed(private val setSpeed: (Float) -> Unit) {
 
     private fun trySpeed(speed: Float): Boolean = try {
         setSpeed(speed)
+        Diagnostics.log(Event.RATE,"setPlaybackParams $applied -> $speed base=$base auto=$automatic backlogMs=$depthMs")
         applied = speed
         true
-    } catch (_: IllegalArgumentException) {
-        false
-    } catch (_: IllegalStateException) {
+    } catch (e: RuntimeException) {
+        Diagnostics.log(Event.REJECTED,"setPlaybackParams $applied -> $speed base=$base backlogMs=$depthMs rollback=${if (speed == 1f) applied else 1f}",e)
         false
     }
 
