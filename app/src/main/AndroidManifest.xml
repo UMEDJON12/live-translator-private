@@ -22,6 +22,9 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <activity android:name=".StartActivity" android:exported="false"
+            android:theme="@style/Theme.SilentStart" android:excludeFromRecents="true"
+            android:taskAffinity=""/>
         <service android:name=".LiveService" android:exported="false" android:foregroundServiceType="mediaProjection"/>
         <service android:name=".UpdateDownloadService" android:exported="false" android:foregroundServiceType="dataSync"/>
         <service android:name=".UpdateJob" android:exported="true" android:permission="android.permission.BIND_JOB_SERVICE"/>

@@ -46,9 +46,11 @@ object Control {
             n.addAction(Notification.Action.Builder(null as android.graphics.drawable.Icon?,name,pi).build())
         }
         fun command(cmd: String) = PendingIntent.getService(c,0,Intent(c,LiveService::class.java).setAction(cmd),IMMUTABLE)
-        if (!running) action(startLabel,openIntent(START))
+        if (!running) action(startLabel,PendingIntent.getActivity(c,1,
+            Intent(c,StartActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION),IMMUTABLE))
         else {
-            if (state != State.PAUSED) action(resetLabel,command("reset"))
+            if (live?.canReset == true) action(resetLabel,command("reset"))
             if (controls != "float" || !Settings.canDrawOverlays(c)) {
                 if (state == State.PAUSED) action(resumeLabel, command("resume")) else action(pauseLabel,command("pause"))
                 action(stopLabel,command("stop"))
@@ -68,6 +70,8 @@ class LiveService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private var projection: MediaProjection? = null
     private var session: Session? = null
+    private var tail: Session? = null
+    val canReset get() = session != null || tail != null
     private var input: MediaInput? = null
     private var generation = 0
     private var bubble: LinearLayout? = null
@@ -112,6 +116,7 @@ class LiveService : Service() {
 
     private fun begin() {
         val mp = projection ?: return
+        cancelTail()
         val key = Vault.read(this)
         if (key.isEmpty()) { stop(State.KEY); return }
         val id = ++generation
@@ -130,18 +135,35 @@ class LiveService : Service() {
             } else input?.attach(s)
         } catch (_: Exception) { stop(State.AUDIO) }
     }
+    private fun cancelTail() {
+        tail?.close()
+        tail = null
+    }
     private fun silence() {
+        cancelTail()
         generation++
         input?.attach(null)
         session?.close()
         session = null
     }
-    fun reset() { input?.reset() }
-    fun toggle() {
-        if (session == null) begin() else {
-            silence()
+    fun reset() {
+        if (tail != null) {
+            cancelTail()
             Control.update(this,State.PAUSED)
+        } else input?.reset()
+    }
+    fun toggle() {
+        val old = session
+        if (old == null) { begin(); return }
+        input?.attach(null)
+        generation++
+        session = null
+        tail = old
+        old.pause {
+            // Runs on main. A resume, reset or stop may have retired this session already.
+            if (tail === old) reset()
         }
+        Control.update(this,State.PAUSED)
     }
     fun reconfigure() {
         if (session != null) { silence(); begin() } else refresh()
@@ -235,7 +257,7 @@ class LiveService : Service() {
             skin(colors.accent,colors.tint,true)
             text = tr("Сбросить","Reset")
             contentDescription = resetLabel
-            visibility = if (session == null) View.GONE else View.VISIBLE
+            visibility = if (canReset) View.VISIBLE else View.GONE
         }
         (panel.getChildAt(3) as Button).apply {
             skin(colors.danger,android.graphics.Color.TRANSPARENT,true)

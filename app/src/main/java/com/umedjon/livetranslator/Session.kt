@@ -35,6 +35,25 @@ fun failureKind(code: Int, reason: String): State {
     }
 }
 
+// Input may have ended automatically before the user presses Pause.
+// Only Session writes this state. The playback thread reads waiting without taking its lock.
+internal class LiveTurn {
+    @Volatile var waiting = false
+        private set
+    private var endSent = false
+
+    fun input() { endSent = false; waiting = true }
+    fun end(): Boolean {
+        if (endSent) return false
+        endSent = true
+        waiting = true
+        return true
+    }
+    fun audio() { waiting = true }
+    fun complete() { waiting = false }
+    fun reset() { endSent = false; waiting = false }
+}
+
 // The capture thread and OkHttp callbacks serialize state changes on this object.
 // A retired socket can drain its last utterance but can never send new media.
 class Session(private val c: Context, private val secret: String, private val status: (State)->Unit,
@@ -42,7 +61,7 @@ class Session(private val c: Context, private val secret: String, private val st
     private val main = Handler(Looper.getMainLooper())
     private val setup = GoogleLive.setup(c.modelId,c.target,c.prefs.getBoolean("echo",false),c.voiceId)
     private var current: WebSocket? = null
-    private var draining: WebSocket? = null
+    @Volatile private var draining: WebSocket? = null
     private val pending = ArrayDeque<String>()
     private val deferred = ArrayDeque<ByteArray>()
     private var ready = false
@@ -51,17 +70,35 @@ class Session(private val c: Context, private val secret: String, private val st
     private var retryAt = 0L
     private var previous = State.STOPPED
     private var active = false
-    private val speaker = Speaker(c) { fatal(State.AUDIO) }
+    private var paused = false
+    private val turn = LiveTurn()
+    private val speaker = Speaker(c, { turn.waiting || draining != null }) { fatal(State.AUDIO) }
     private fun show(s: State) {
-        if (previous != s && !closed) { previous = s; status(s) }
+        if (previous != s && !closed && !paused) { previous = s; status(s) }
     }
 
     @Synchronized fun start() {
-        if (!closed && current == null && SystemClock.elapsedRealtime() >= retryAt) connect()
+        if (!closed && !paused && current == null && SystemClock.elapsedRealtime() >= retryAt) connect()
+    }
+
+    @Synchronized fun pause(done: () -> Unit) {
+        if (closed || paused) return
+        paused = true
+        main.removeCallbacksAndMessages(null)
+        main.postDelayed(done,4000)
+        val ws = current
+        if (ws != null && turn.end()) {
+            // A connection still negotiating must send its queued audio before the end marker.
+            if (!ready) pending.addLast(GoogleLive.end)
+            else if (!ws.send(GoogleLive.end)) failed(ws,State.RETRY)
+        }
+        if (ws == null) turn.reset()
+        speaker.whenDrained { main.post(done) }
     }
 
     @Synchronized fun reset() {
-        if (closed) return
+        if (closed || paused) return
+        turn.reset()
         val old = current
         val retiring = draining
         current = null
@@ -88,9 +125,10 @@ class Session(private val c: Context, private val secret: String, private val st
     }
 
     @Synchronized fun push(frame: ByteArray?) {
-        if (closed) return
+        if (closed || paused) return
         if (current == null && frame == null && pending.isEmpty()) return
         if (previous == State.QUOTA && SystemClock.elapsedRealtime() < retryAt) return
+        if (frame != null) turn.input() else if (!turn.end()) return
         if (frame != null && !active) {
             active = true
             if (ready) show(State.LIVE)
@@ -116,12 +154,14 @@ class Session(private val c: Context, private val secret: String, private val st
     private fun finishDrain() {
         val old = draining ?: return
         old.close(1000,null)
-        draining = null
         speaker.endPhrase()
         while (deferred.isNotEmpty()) {
             val part = deferred.removeFirst()
             if (part.isEmpty()) speaker.endPhrase() else speaker.play(part)
         }
+        // Keep playback open until every deferred packet is in Playout.
+        draining = null
+        speaker.wake()
     }
 
     @Synchronized private fun failed(ws: WebSocket, kind: State) {
@@ -132,7 +172,12 @@ class Session(private val c: Context, private val secret: String, private val st
         ready = false
         ws.cancel()
         active = false
-        if (kind != State.RETRY) pending.clear()
+        if (paused || kind != State.RETRY) pending.clear()
+        if (pending.isEmpty()) {
+            turn.reset()
+            speaker.wake()
+        }
+        if (paused) return
         when (kind) {
             State.OPTIONS,State.KEY -> { fatal(kind); return }
             State.WAITING -> retryAt = 0L
@@ -147,6 +192,7 @@ class Session(private val c: Context, private val secret: String, private val st
 
     @Synchronized private fun receive(ws: WebSocket, text: String) {
         if (closed || (ws !== current && ws !== draining)) return
+        if (paused && ws === current && !turn.waiting) return
         try {
             val data = JSONObject(text)
             data.optJSONObject("error")?.let { failed(ws,failureKind(it.optInt("code"),it.toString())); return }
@@ -154,9 +200,10 @@ class Session(private val c: Context, private val secret: String, private val st
                 ready = true
                 show(if (active || pending.isNotEmpty()) State.LIVE else State.WAITING)
                 while (pending.isNotEmpty()) if (!ws.send(pending.removeFirst())) { failed(ws,State.RETRY); return }
-                main.postDelayed({ synchronized(this) { if (current === ws) failures = 0 } },90000)
+                if (!paused) main.postDelayed({ synchronized(this) { if (current === ws) failures = 0 } },90000)
             }
             GoogleLive.audio(data) {
+                if (ws === current) turn.audio()
                 if (ws === current && draining != null) {
                     if (deferred.size >= 50) finishDrain()
                     if (draining != null) deferred.addLast(it) else speaker.play(it)
@@ -164,13 +211,17 @@ class Session(private val c: Context, private val secret: String, private val st
             }
             if (data.optJSONObject("serverContent")?.optBoolean("turnComplete") == true) {
                 if (ws === draining) finishDrain()
-                else if (draining == null) speaker.endPhrase()
-                else deferred.addLast(ByteArray(0))
+                else {
+                    if (draining == null) speaker.endPhrase() else deferred.addLast(ByteArray(0))
+                    turn.complete()
+                    speaker.wake()
+                }
             }
-            if (ws === current && data.has("goAway")) {
+            if (!paused && ws === current && data.has("goAway")) {
                 finishDrain()
-                ws.send(GoogleLive.end)
+                if (turn.end()) ws.send(GoogleLive.end)
                 draining = ws
+                turn.reset()
                 ready = false
                 connect()
                 main.postDelayed({ synchronized(this) { if (ws === draining) finishDrain() } },3500)

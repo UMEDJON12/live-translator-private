@@ -25,6 +25,12 @@ assert all(node.get(android+"permission") != "android.permission.BIND_ACCESSIBIL
            for node in manifest.findall("application/service"))
 assert any(node.get(android+"foregroundServiceType") in ("mediaProjection", "32", "0x20", "0x00000020")
            for node in manifest.findall("application/service"))
+start = next(node for node in manifest.findall("application/activity")
+             if node.attrib[android+"name"].endswith(".StartActivity"))
+assert start.attrib[android+"exported"] == "false"
+assert start.attrib[android+"excludeFromRecents"] == "true"
+assert start.attrib[android+"taskAffinity"] == ""
+assert android+"theme" in start.attrib
 fingerprint = re.search(r'certificate SHA-256 digest: ([a-f0-9]{64})',cert)[1]
 assert fingerprint == Path('.github/signing.sha256').read_text().strip()
 assert Path('app/build/outputs/mapping/release/mapping.txt').stat().st_size > 0
@@ -32,7 +38,7 @@ with ZipFile(apk) as z:
     dex = b''.join(z.read(n) for n in z.namelist() if re.fullmatch(r'classes\d*.dex',n))
     assert b"FirebaseMessagingService" not in dex
     assert b"com.google.firebase.MESSAGING_EVENT" not in Path(sys.argv[2]).with_name("manifest.xml").read_bytes()
-    for token in [b'MainActivity;',b'LiveService;',b'UpdateDownloadService;',b'AudioPlaybackCaptureConfiguration',b'excludeUid',
+    for token in [b'MainActivity;',b'StartActivity;',b'LiveService;',b'audioStreamEnd',b'UpdateDownloadService;',b'AudioPlaybackCaptureConfiguration',b'excludeUid',
                   b'Content-Range',b'Download/Live Translator',b'setAllowedCapturePolicy',b'gemini-4-live-translate',b'translationConfig',b'BidiGenerateContent']:
         assert token in dex, token
     assert not any(n.endswith(('.p12','.jks','.session','.env')) for n in z.namelist())

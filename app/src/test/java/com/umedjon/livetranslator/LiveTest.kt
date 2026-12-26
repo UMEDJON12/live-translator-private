@@ -68,11 +68,11 @@ class LiveTest {
         }
         repeat(30) { feed(silence) }
         feed(speech)
-        repeat(16) { feed(silence) }
+        repeat(23) { feed(silence) }
         feed(speech)
         repeat(25) { feed(soft) }
         feed(speech)
-        repeat(17) { feed(silence) }
+        repeat(24) { feed(silence) }
         feed(soft)
         assertFalse("reset" in events)
         feed(speech)

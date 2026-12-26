@@ -91,7 +91,30 @@ class MediaInput(private val c: Context, projection: MediaProjection, private va
     }
 }
 
-class Speaker(private val c: Context, private val failure: () -> Unit) {
+// Called only after Playout and the non-blocking write have both finished.
+// A network gap is not a turn boundary, and elapsed time cannot prove a track has played.
+internal class PlaybackProgress {
+    private var head = 0L
+    private var since = -1L
+
+    fun padding(now: Long, played: Long, written: Long, bufferFrames: Int): Int {
+        if (since < 0 || head != played) { head = played; since = now }
+        val left = written - played
+        if (left <= 0 || left >= bufferFrames) return 0
+        // Older devices can require a full buffer both initially and after an underrun.
+        if (written >= bufferFrames && now - since < 100) return 0
+        return bufferFrames - left.toInt()
+    }
+
+    enum class State { BUFFERED, WAITING_FOR_TURN, DRAINED }
+    fun state(waiting: Boolean, played: Long, written: Long) = when {
+        played < written -> State.BUFFERED
+        waiting -> State.WAITING_FOR_TURN
+        else -> State.DRAINED
+    }
+}
+
+class Speaker(private val c: Context, private val waiting: () -> Boolean, private val failure: () -> Unit) {
     private val manager = c.getSystemService(AudioManager::class.java)!!
     private val attrs = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -108,7 +131,8 @@ class Speaker(private val c: Context, private val failure: () -> Unit) {
     private var offset = 0
     private var written = 0L
     private var emptySince = -1L
-    private var lastWrite = 0L
+    private var progress = PlaybackProgress()
+    private var drained: (() -> Unit)? = null
     private var playing = false
 
     init {
@@ -160,23 +184,35 @@ class Speaker(private val c: Context, private val failure: () -> Unit) {
         val part = pending
         if (part == null) {
             if (!stream.idle()) return 10
-            if (!playing) return 500
-            val played = player.playbackHeadPosition.toLong() and 0xffffffffL
-            if (played < written && now-lastWrite < 1000) {
-                // Before API 31 the platform can require a full track to start a short phrase.
-                if (Build.VERSION.SDK_INT < 31 && written < player.bufferSizeInFrames) {
-                    pending = ByteArray(((player.bufferSizeInFrames-written)*2).toInt())
-                    return 0
+            val played = if (playing) player.playbackHeadPosition.toLong() and 0xffffffffL else 0L
+            val state = progress.state(waiting(),played,written)
+            if (state == PlaybackProgress.State.BUFFERED) {
+                if (Build.VERSION.SDK_INT < 31) {
+                    val frames = progress.padding(now,played,written,player.bufferSizeInFrames)
+                    if (frames > 0) {
+                        pending = ByteArray(frames*2)
+                        return 0
+                    }
                 }
                 return 20
             }
+            val complete = state == PlaybackProgress.State.DRAINED
+            if (complete && drained != null) {
+                // This callback only posts to main. Never take the Session lock here.
+                drained?.invoke()
+                drained = null
+                return 500
+            }
+            if (!playing) return 500
             if (emptySince < 0) emptySince = now
             if (now-emptySince < 500) return 20
             releaseFocus()
+            if (!complete) return 500
             player.pause()
             player.flush()
             playing = false
             written = 0
+            progress = PlaybackProgress()
             stream.drained()
             return 500
         }
@@ -187,7 +223,6 @@ class Speaker(private val c: Context, private val failure: () -> Unit) {
         check(count >= 0)
         if (count == 0) return 5
         if (!playing) { player.play(); playing = true }
-        lastWrite = now
         written += count/2
         offset += count
         if (offset == part.size) pending = null
@@ -205,7 +240,14 @@ class Speaker(private val c: Context, private val failure: () -> Unit) {
     fun endPhrase() = synchronized(lock) {
         if (!closed) { stream.add(ByteArray(0),SystemClock.elapsedRealtime()); lock.notifyAll() }
     }
+    fun wake() = synchronized(lock) { lock.notifyAll() }
+    fun whenDrained(callback: () -> Unit) = synchronized(lock) {
+        drained = callback
+        lock.notifyAll()
+    }
     private fun clear() {
+        drained = null
+        progress = PlaybackProgress()
         stream = Playout()
         pending = null
         offset = 0

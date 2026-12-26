@@ -77,6 +77,7 @@ class VoiceGate {
     private var quiet = 0
     private var floor = 12.0
     private var heardSpeech = false
+    private val resetFrames = 24 // 2.4 seconds of digital silence
     private var silence = 0
     private var restart = false
 
@@ -89,8 +90,8 @@ class VoiceGate {
             if (i % 320 == 318) { peak = maxOf(peak,sqrt(power/160)); power = 0.0 }
         }
         // Only digital silence indicates a stopped source. Keep a soft onset after the gap.
-        silence = if (peak == 0.0) minOf(17,silence+1) else 0
-        if (heardSpeech && silence == 17) restart = true
+        silence = if (peak == 0.0) minOf(resetFrames,silence+1) else 0
+        if (heardSpeech && silence == resetFrames) restart = true
         if (peak < maxOf(45.0, floor*3)) floor = floor*0.9 + peak*0.1
         if (peak >= maxOf(38.0, minOf(140.0,floor*2.6))) {
             if (restart) onRestart()

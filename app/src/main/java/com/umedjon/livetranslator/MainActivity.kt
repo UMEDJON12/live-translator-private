@@ -66,7 +66,7 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); handle(intent) }
     private fun handle(i: Intent) {
         when (i.action) {
-            START -> { navigate("home"); if (!Control.running) start() }
+            OPEN_SETTINGS -> navigate("settings")
             UPDATES -> {
                 navigate("updates")
                 Updates.fromNotice(this)
@@ -278,7 +278,7 @@ class MainActivity : Activity() {
         indicator.setColor(if (missing) State.PAUSED.indicator() else Control.state.indicator())
         status.update(if (missing) tr("Добавьте API-ключ в настройках","Add an API key in Settings") else describe(Control.state))
         primary.update(when { !Control.running -> startLabel; Control.state == State.PAUSED -> resumeLabel; else -> pauseLabel })
-        resetButton.visibility = if (Control.running && Control.state != State.PAUSED) View.VISIBLE else View.GONE
+        resetButton.visibility = if (Control.live?.canReset == true) View.VISIBLE else View.GONE
         stop.visibility = if (Control.running) View.VISIBLE else View.GONE
         updateChoices()
     }
@@ -317,10 +317,7 @@ class MainActivity : Activity() {
     override fun onActivityResult(code: Int, result: Int, data: Intent?) {
         super.onActivityResult(code,result,data)
         when (code) {
-            2 -> if (result == RESULT_OK && data != null && !Control.running) {
-                runCatching { startForegroundService(Intent(this,LiveService::class.java).setAction(START).putExtra("consent",data)) }
-                    .onFailure { Control.update(this,State.DENIED) }
-            } else if (!Control.running) Control.update(this,State.DENIED)
+            2 -> handleCaptureConsent(result,data)
             3 -> {
                 if (Settings.canDrawOverlays(this) && pendingOverlay.isNotEmpty()) selectControls(pendingOverlay)
                 else message(tr("Нет разрешения поверх окон","Overlay permission not granted"))
@@ -558,8 +555,8 @@ class MainActivity : Activity() {
         line(tr("Звук","Audio"),20,true)
         toggle(tr("Сбрасывать прошлый перевод при паузе/смене аудио",
             "Reset previous translation after a pause or audio change"),"autoReset",true)
-        line(tr("При новой речи после 1,7 секунды тишины старый перевод прервётся.",
-            "New speech after 1.7 seconds of silence stops the previous translation."))
+        line(tr("При новой речи после 2,4 секунды полной тишины старый перевод прервётся.",
+            "New speech after 2.4 seconds of digital silence stops the previous translation."))
         toggle(tr("Приглушать оригинал во время перевода","Lower original audio during translation"),"duck",true)
         line(tr("Если видео встаёт на паузу, выключите приглушение.","If playback pauses, disable volume lowering."))
         val label = tr("Громкость перевода","Translation volume")
