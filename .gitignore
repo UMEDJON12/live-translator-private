@@ -15,6 +15,3 @@ local.properties
 keystore.properties
 signing/
 __pycache__/
-
-google-services.json
-app/src/push/res/values/firebase.xml

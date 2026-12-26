@@ -26,11 +26,11 @@ object Updates {
     var background = false
     var percent = -1
     var phase = ""
-    private var checking = false
+    var checking = false
+        private set
     @Volatile private var serial = 0
     @Volatile private var checkCall: Call? = null
     private var initialized = false
-    private var offered = 0L
 
     fun display(next: UpdateWindow) {
         window = next
@@ -57,7 +57,6 @@ object Updates {
             c.notifications.createNotificationChannel(NotificationChannel(id,label,importance))
         channel("transfer",c.tr("Загрузка обновлений","Update downloads"),NotificationManager.IMPORTANCE_LOW)
         channel("updates",c.tr("Результат загрузки","Download result"),NotificationManager.IMPORTANCE_DEFAULT)
-        channel("releases",c.tr("Новые версии","New releases"),NotificationManager.IMPORTANCE_DEFAULT)
     }
     fun allowed(c: Context, channel: String) = c.notifications.areNotificationsEnabled() &&
         c.notifications.getNotificationChannel(channel)?.importance != NotificationManager.IMPORTANCE_NONE
@@ -66,24 +65,21 @@ object Updates {
         if (!initialized) {
             initialized = true
             channels(c)
+            if (c.notifications.getNotificationChannel("releases") != null) {
+                c.notifications.cancel(40)
+                c.notifications.deleteNotificationChannel("releases")
+            }
             available = c.readUpdate(c.value("latestRelease"))
             if (c.savedUpdate == null) c.prefs.edit().remove("savedRelease").remove("savedUri").remove("savedLength").apply()
         }
         val jobs = c.getSystemService(JobScheduler::class.java)!!
         if (jobs.getPendingJob(173) == null) jobs.schedule(JobInfo.Builder(173,ComponentName(c,UpdateJob::class.java))
             .setPeriodic(6*3600000L).build())
-        if ((c.prefs.getBoolean("auto",true) || c.prefs.getBoolean("alerts",false)) && due(c)) check(c,true)
+        if (c.prefs.getBoolean("auto",true) && due(c)) check(c,true)
     }
 
-    fun offer(c: Context) {
-        val item = available ?: return
-        if (foreground && !busy && active == null && window == UpdateWindow.NONE &&
-            (c.prefs.getBoolean("auto",true) || c.prefs.getBoolean("frequent",false)) && offered < item.code) {
-            offered = item.code
-            display(UpdateWindow.OFFER)
-        }
-    }
     fun fromNotice(c: Context) {
+        if (checking && (available != null || c.savedUpdate != null)) cancelCheck()
         background = false
         when {
             active != null -> display(UpdateWindow.DOWNLOAD)
@@ -136,11 +132,9 @@ object Updates {
                     available = item
                     status = if (item == null) c.tr("Нет опубликованных обновлений","No published updates")
                         else c.tr("Доступна версия","New version")+" "+item.name
-                    if (item != null && !manual) announce(c,item)
                     if (manual) {
-                        offered = item?.code ?: 0L
                         window = if (item == null) UpdateWindow.MESSAGE else UpdateWindow.OFFER
-                    } else offer(c)
+                    }
                 }.onFailure {
                     if (manual) {
                         status = c.tr("Не удалось проверить обновления. Проверьте подключение к интернету.",
@@ -154,19 +148,8 @@ object Updates {
         }
     }
 
-    private fun announce(c: Context, item: Update) {
-        if (!c.prefs.getBoolean("alerts",false) || c.prefs.getLong("notified",0)>=item.code) return
-        channels(c)
-        if (!allowed(c,"releases")) return
-        val notice = Notification.Builder(c,"releases").setSmallIcon(R.drawable.wave)
-            .setContentTitle(c.titleLive+" "+item.name)
-            .setContentText(c.tr("Доступно обновление. Посмотреть изменения","Update available. View changes"))
-            .setContentIntent(c.openIntent(UPDATES)).setAutoCancel(true).build()
-        c.notifications.notify(40,notice)
-        c.prefs.edit().putLong("notified",item.code).apply()
-    }
-
     fun download(c: Context) {
+        if (checking) cancelCheck()
         if (available == null || active != null || busy) return
         background = false
         busy = true
@@ -182,6 +165,7 @@ object Updates {
     }
 
     fun install(context: Context) {
+        if (checking) cancelCheck()
         if (busy || active != null) return
         val c = context.applicationContext
         val info = c.savedUpdate ?: return
@@ -229,7 +213,7 @@ object Updates {
 }
 class UpdateJob : JobService() {
     override fun onStartJob(params: JobParameters): Boolean {
-        if ((!prefs.getBoolean("auto",true) && !prefs.getBoolean("alerts",false)) || !Updates.due(this) || Updates.busy || Updates.active != null) return false
+        if (!prefs.getBoolean("auto",true) || !Updates.due(this) || Updates.busy || Updates.active != null) return false
         Updates.check(this,true) { jobFinished(params,false) }
         return true
     }

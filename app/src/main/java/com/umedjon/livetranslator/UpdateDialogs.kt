@@ -45,8 +45,6 @@ class UpdateDialogs(private val a: MainActivity) {
         if (wantsBackground && canHide()) hideTransfer()
         else if (wantsBackground) wantsBackground = false
         if (Updates.active == null && Updates.window != UpdateWindow.DOWNLOAD) Updates.background = false
-        ReleasePush.configure(a.applicationContext)
-        Updates.offer(a)
         polling()
     }
     fun pause() { handler.removeCallbacks(poll) }
@@ -73,18 +71,18 @@ class UpdateDialogs(private val a: MainActivity) {
     fun notificationSettings() {
         a.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE,a.packageName))
     }
-    fun ensureNotifications(background: Boolean) {
-        if (if (background) canHide() else Updates.allowed(a,"releases")) {
-            if (background) hideTransfer()
+    private fun ensureNotifications() {
+        if (canHide()) {
+            hideTransfer()
             return
         }
-        wantsBackground = background
+        wantsBackground = true
         if (Build.VERSION.SDK_INT>=33 && a.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED) {
             a.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS),5)
         } else {
             AlertDialog.Builder(a).setTitle(a.tr("Разрешите уведомления","Allow notifications"))
-                .setMessage(a.tr("Включите уведомления о загрузке и обновлениях в настройках Android.",
-                    "Enable download and update notifications in Android settings."))
+                .setMessage(a.tr("Включите уведомления о ходе и результате загрузки в настройках Android.",
+                    "Enable download progress and result notifications in Android settings."))
                 .setPositiveButton(a.tr("Настройки","Settings")) { _,_ -> notificationSettings() }
                 .setNegativeButton(cancel) { _,_ -> wantsBackground = false }.show()
         }
@@ -96,15 +94,8 @@ class UpdateDialogs(private val a: MainActivity) {
         wantsBackground = false
         Updates.render?.invoke()
     }
-    fun alertsChanged() { ReleasePush.configure(a.applicationContext); Updates.render?.invoke() }
-    fun alertsStatus(): String = with(a) {
-        when {
-            !prefs.getBoolean("alerts",false) -> tr("Уведомления о новых версиях выключены","New version notifications off")
-            !Updates.allowed(a,"releases") -> tr("Уведомления отключены в Android","Notifications disabled in Android")
-            else -> ReleasePush.status(a)
-        }
-    }
     private fun beginInstall() {
+        if (Updates.checking) Updates.cancelCheck()
         close()
         if (a.packageManager.canRequestPackageInstalls()) Updates.install(a)
         else a.startActivityForResult(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+a.packageName)),4)
@@ -135,7 +126,7 @@ class UpdateDialogs(private val a: MainActivity) {
                 setOnClickListener { run() }
             },LinearLayout.LayoutParams(-1,-2))
         }
-        action(tr("Продолжить загрузку в фоне","Continue in background")) { ensureNotifications(true) }
+        action(tr("Продолжить загрузку в фоне","Continue in background")) { ensureNotifications() }
         action(tr("Отменить загрузку","Cancel download")) { Updates.active?.cancel() }
         builder.setTitle(tr("Скачивание версии","Downloading version")+" "+Updates.available?.name.orEmpty())
             .setView(ScrollView(a).apply { addView(root) })

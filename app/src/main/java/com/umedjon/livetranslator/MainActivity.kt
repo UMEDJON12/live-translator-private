@@ -465,7 +465,7 @@ class MainActivity : Activity() {
 
     private fun updateScreen() {
         line(tr("Установленная версия","Installed version")+" · "+BuildConfig.VERSION_NAME)
-        val state = line("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        val state = line("")
         val details = line("")
         val check = button(tr("Проверить обновления","Check for updates"),true) { Updates.check(this) }
         val action = button("") {
@@ -485,33 +485,26 @@ class MainActivity : Activity() {
         }
         toggle(tr("Дополнительно проверять при входе и каждую минуту в приложении",
             "Also check on entry and every minute while open"),"frequent") { updateUi.polling() }
-        toggle(tr("Уведомлять о новых версиях","Notify about new versions"),"alerts") {
-            if (prefs.getBoolean("alerts",false)) {
-                updateUi.ensureNotifications(false)
-                Updates.check(this,true)
-            } else notifications.cancel(40)
-            updateUi.alertsChanged()
-        }
-        val alertsStatus = line("")
-        button(tr("Разрешения уведомлений Android","Android notification permissions")) {
+        button(tr("Уведомления фоновой загрузки","Background download notifications")) {
             updateUi.notificationSettings()
         }
         updateRender = {
             val info = Updates.available
             val current = Updates.active
             val text = if (current == null) Updates.status else Updates.phase
+            state.accessibilityLiveRegion = if (current == null && Updates.window == UpdateWindow.NONE)
+                View.ACCESSIBILITY_LIVE_REGION_POLITE else View.ACCESSIBILITY_LIVE_REGION_NONE
             state.update(text)
             state.visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
             details.update(info?.let { updateUi.description(it) }.orEmpty())
             details.visibility = if (info == null || current != null) View.GONE else View.VISIBLE
-            check.isEnabled = !Updates.busy && current == null
+            check.isEnabled = (!Updates.busy || Updates.checking) && current == null
             action.update(if (current != null) tr("Показать ход загрузки","Show download progress")
                 else tr("Посмотреть обновление","View update"))
             action.visibility = if (info != null || current != null) View.VISIBLE else View.GONE
             action.isEnabled = !Updates.busy
             cancel.visibility = if (current != null) View.VISIBLE else View.GONE
             saved.isEnabled = !Updates.busy && current == null
-            alertsStatus.update(updateUi.alertsStatus())
         }
         updateRender?.invoke()
     }

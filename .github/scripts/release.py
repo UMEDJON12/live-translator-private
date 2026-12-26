@@ -30,6 +30,8 @@ assert fingerprint == Path('.github/signing.sha256').read_text().strip()
 assert Path('app/build/outputs/mapping/release/mapping.txt').stat().st_size > 0
 with ZipFile(apk) as z:
     dex = b''.join(z.read(n) for n in z.namelist() if re.fullmatch(r'classes\d*.dex',n))
+    assert b"FirebaseMessagingService" not in dex
+    assert b"com.google.firebase.MESSAGING_EVENT" not in Path(sys.argv[2]).with_name("manifest.xml").read_bytes()
     for token in [b'MainActivity;',b'LiveService;',b'UpdateDownloadService;',b'AudioPlaybackCaptureConfiguration',b'excludeUid',
                   b'Content-Range',b'Download/Live Translator',b'setAllowedCapturePolicy',b'gemini-4-live-translate',b'translationConfig',b'BidiGenerateContent']:
         assert token in dex, token
