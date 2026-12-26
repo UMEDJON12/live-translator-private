@@ -179,13 +179,16 @@ class MainActivity : Activity() {
             permissions.add(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= 33 && !notifications.areNotificationsEnabled() && !prefs.getBoolean("asked",false)) {
             permissions.add(Manifest.permission.POST_NOTIFICATIONS)
-            prefs.edit().putBoolean("asked",true).apply()
+
         }
         if (permissions.isNotEmpty()) {
             AlertDialog.Builder(this).setTitle(tr("Доступ к медиазвуку","Media audio access"))
                 .setMessage(tr("Android называет разрешение «Микрофон». Оно нужно для системного звука. Приложение не слушает микрофон. Для управления из панели разрешите уведомления.",
                     "Android calls the permission Microphone. It is required for playback capture. The app never listens to the microphone. Allow notifications for panel controls."))
-                .setPositiveButton(android.R.string.ok) { _,_ -> requestPermissions(permissions.toTypedArray(),1) }
+                .setPositiveButton(android.R.string.ok) { _,_ ->
+                    prefs.edit().putBoolean("asked",true).apply()
+                    requestPermissions(permissions.toTypedArray(),1)
+                }
                 .setNegativeButton(android.R.string.cancel,null).show()
             return
         }
@@ -245,7 +248,7 @@ class MainActivity : Activity() {
         }
         root.addView(input)
         val list = ListView(this).apply { choiceMode = ListView.CHOICE_MODE_SINGLE }
-        root.addView(list, LinearLayout.LayoutParams(-1,0,1f))
+        root.addView(list, LinearLayout.LayoutParams(-1, (resources.displayMetrics.heightPixels * 0.52).toInt()))
         val dialog = AlertDialog.Builder(this).setTitle(titleText).setView(root)
             .setNegativeButton(android.R.string.cancel,null).create()
         fun filter(q: String) {
@@ -262,7 +265,7 @@ class MainActivity : Activity() {
         })
         filter("")
         dialog.show()
-        dialog.window?.setLayout(-1,(resources.displayMetrics.heightPixels*0.82).toInt())
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
     }
     private fun chooseVoice() {
         val cache = value("voices")

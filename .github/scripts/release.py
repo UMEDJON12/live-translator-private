@@ -2,6 +2,7 @@ import hashlib
 import json
 import re
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -10,7 +11,20 @@ info = Path(sys.argv[2]).read_text()
 cert = Path(sys.argv[3]).read_text()
 pkg, code, name = re.search(r"package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'",info).groups()
 assert pkg == 'com.umedjon.livetranslator' and name == sys.argv[4]
-assert "sdkVersion:'29'" in info and "targetSdkVersion:'37'" in info
+manifest = ET.parse(Path(sys.argv[2]).with_name("manifest.xml")).getroot()
+android = "{http://schemas.android.com/apk/res/android}"
+sdk = manifest.find("uses-sdk")
+assert sdk is not None
+for attr, expected in [("minSdkVersion", 29), ("targetSdkVersion", 37)]:
+    actual = sdk.attrib[android + attr]
+    assert re.fullmatch(str(expected) + r"(?:\.0)?", actual), (attr, actual)
+permissions = {node.attrib[android+"name"] for node in manifest.findall("uses-permission")}
+assert "android.permission.RECORD_AUDIO" in permissions
+assert "android.permission.FOREGROUND_SERVICE_MICROPHONE" not in permissions
+assert all(node.get(android+"permission") != "android.permission.BIND_ACCESSIBILITY_SERVICE"
+           for node in manifest.findall("application/service"))
+assert any(node.get(android+"foregroundServiceType") in ("mediaProjection", "32", "0x20", "0x00000020")
+           for node in manifest.findall("application/service"))
 fingerprint = re.search(r'certificate SHA-256 digest: ([a-f0-9]{64})',cert)[1]
 assert fingerprint == Path('.github/signing.sha256').read_text().strip()
 assert Path('app/build/outputs/mapping/release/mapping.txt').stat().st_size > 0

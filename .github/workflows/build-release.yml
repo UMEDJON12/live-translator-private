@@ -67,6 +67,7 @@ jobs:
           set -euo pipefail
           "$BT/apksigner" verify --verbose --print-certs "$APK" > "$RUNNER_TEMP/cert"
           "$BT/aapt2" dump badging "$APK" > "$RUNNER_TEMP/info"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$APK" > "$RUNNER_TEMP/manifest.xml"
           python3 .github/scripts/release.py "$APK" "$RUNNER_TEMP/info" "$RUNNER_TEMP/cert" "$VERSION"
       - name: Archive source and signing identity in verified private repository
         if: inputs.publish_private_release

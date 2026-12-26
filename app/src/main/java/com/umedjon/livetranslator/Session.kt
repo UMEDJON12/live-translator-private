@@ -112,7 +112,7 @@ class Session(private val c: Context, private val secret: String, private val st
                 ready = true
                 show(State.LIVE)
                 while (pending.isNotEmpty()) if (!ws.send(pending.removeFirst())) { failed(ws,State.RETRY); return }
-                main.postDelayed({ synchronized(this) { if (current === ws) failures = 0 } },30000)
+                main.postDelayed({ synchronized(this) { if (current === ws) failures = 0 } },90000)
             }
             GoogleLive.audio(data) {
                 if (ws === current && draining != null) {
@@ -143,7 +143,7 @@ class Session(private val c: Context, private val secret: String, private val st
             failed(webSocket,failureKind(code,reason))
         }
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            failed(webSocket,failureKind(response?.code ?: 0,""))
+            failed(webSocket,if (response?.code == 400) State.KEY else failureKind(response?.code ?: 0,""))
         }
     }
     @Synchronized fun close() {
