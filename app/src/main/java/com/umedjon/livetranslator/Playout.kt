@@ -24,13 +24,16 @@ class Playout {
         lastPacket = now
     }
 
+    // Includes the uncommitted fade-out. Turn markers have no duration.
+    val queuedFrames: Int get() = (queued + tail.size) / 2
+
     fun idle() = queue.isEmpty() && tail.isEmpty()
 
-    fun next(now: Long, volume: Int, bufferedMs: Long? = null): ByteArray? {
+    fun next(now: Long, volume: Int, bufferedMs: Long? = null, speed: Float = 1f): ByteArray? {
         if (!started) {
             if (queue.isEmpty()) return null
-            // 150 ms of PCM, with a deadline for short utterances and slow networks.
-            if (queued < 150*48 && now-waitingSince < 160 && queue.none { it.isEmpty() }) return null
+            // 150 ms of playback, with a deadline for short utterances and slow networks.
+            if (queued < 150*48*speed && now-waitingSince < 160 && queue.none { it.isEmpty() }) return null
             started = true
         }
         val part = queue.removeFirstOrNull()

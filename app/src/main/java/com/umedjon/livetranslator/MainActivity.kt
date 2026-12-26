@@ -206,6 +206,7 @@ class MainActivity : Activity() {
     private fun toggle(label: String, name: String, default: Boolean = false, changed: ()->Unit = {}) {
         add(Switch(this).apply {
             text = label
+            contentDescription = label
             textSize = 16f
             minHeight = dp(56)
             setPadding(dp(14),dp(10),dp(14),dp(10))
@@ -367,7 +368,7 @@ class MainActivity : Activity() {
     }
 
     private fun search(titleText: String, options: List<String>, selected: Int,
-                       searchable: Boolean = true, choose: (Int)->Unit) {
+                       searchable: Boolean = true, descriptions: List<String>? = null, choose: (Int)->Unit) {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12),dp(12),dp(12),0)
@@ -412,6 +413,7 @@ class MainActivity : Activity() {
                     val chosen = ids[position] == selected
                     return ((convertView as? CheckedTextView) ?: CheckedTextView(this@MainActivity)).apply {
                         text = getItem(position)
+                        contentDescription = descriptions?.get(ids[position])
                         textSize = 16f
                         gravity = Gravity.CENTER_VERTICAL
                         minHeight = dp(54)
@@ -472,6 +474,34 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+    private fun speedSettings() {
+        val title = tr("Скорость озвучки","Translation playback speed")
+        val options = speechSpeeds.map { "${it}x" }
+        val spoken = speechSpeeds.map {
+            val multiplier = it.toString().removeSuffix(".0")
+            if (it == 1f) tr("Обычная скорость","Normal speed")
+            else tr("В ${multiplier.replace('.',',')} раза быстрее","$multiplier times normal speed")
+        }
+        lateinit var selector: Button
+        fun showSpeed(i: Int) {
+            selector.choice(title,options[i],R.drawable.wave)
+            if (Build.VERSION.SDK_INT >= 30) {
+                selector.contentDescription = title
+                selector.stateDescription = spoken[i]
+            } else selector.contentDescription = "$title. ${spoken[i]}"
+        }
+        selector = button("") {
+            search(title,options,speechSpeeds.indexOf(speechSpeed),false,spoken) { i ->
+                prefs.edit().putFloat("speechSpeed",speechSpeeds[i]).apply()
+                showSpeed(i)
+            }
+        }
+        showSpeed(speechSpeeds.indexOf(speechSpeed))
+        toggle(tr("Автоускорение при отставании","Speed up automatically when behind"),"autoSpeed",true)
+        line(tr("Если перевод отстаёт от быстрой речи или видео на скорости 1,5x в YouTube, озвучка плавно ускоряется, а затем возвращается к выбранной скорости.",
+            "If the translation falls behind fast speech or a video playing at 1.5x on YouTube, playback gradually speeds up and then returns to your chosen speed."))
     }
 
     private fun settings() {
@@ -553,6 +583,7 @@ class MainActivity : Activity() {
         button(tr("Обновить список голосов","Refresh voice list")) { loadVoices(false) }
         toggle(tr("Озвучивать речь на выбранном языке","Echo speech already in target language"),"echo") { changed() }
         line(tr("Звук","Audio"),20,true)
+        speedSettings()
         toggle(tr("Сбрасывать прошлый перевод при паузе/смене аудио",
             "Reset previous translation after a pause or audio change"),"autoReset",true)
         line(tr("При новой речи после 2,4 секунды полной тишины старый перевод прервётся.",

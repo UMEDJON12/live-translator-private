@@ -39,6 +39,7 @@ with ZipFile(apk) as z:
     assert b"FirebaseMessagingService" not in dex
     assert b"com.google.firebase.MESSAGING_EVENT" not in Path(sys.argv[2]).with_name("manifest.xml").read_bytes()
     for token in [b'MainActivity;',b'StartActivity;',b'LiveService;',b'audioStreamEnd',b'UpdateDownloadService;',b'AudioPlaybackCaptureConfiguration',b'excludeUid',
+                  b'setPlaybackParams',b'setPitch',b'setSpeed',b'speechSpeed',b'autoSpeed',
                   b'Content-Range',b'Download/Live Translator',b'setAllowedCapturePolicy',b'gemini-4-live-translate',b'translationConfig',b'BidiGenerateContent']:
         assert token in dex, token
     assert not any(n.endswith(('.p12','.jks','.session','.env')) for n in z.namelist())

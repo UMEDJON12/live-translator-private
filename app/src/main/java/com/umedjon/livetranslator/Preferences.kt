@@ -31,6 +31,9 @@ val Context.modelId get() = value("model",MODEL)
 val Context.voiceId get() = value("voice")
 val Context.autoVoice get() = tr("Автоопределение голоса","Automatic voice matching")
 val Context.volume get() = prefs.getInt("volume",100)
+internal val speechSpeeds = listOf(1f,1.25f,1.5f,1.75f,2f)
+internal val Context.speechSpeed get() = prefs.getFloat("speechSpeed",1f).takeIf { it in speechSpeeds } ?: 1f
+internal val Context.autoSpeed get() = prefs.getBoolean("autoSpeed",true)
 val Context.controls get() = value("controls","panel")
 
 data class Models(val items: List<String>, val selected: String) {

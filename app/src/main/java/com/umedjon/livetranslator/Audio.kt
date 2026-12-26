@@ -125,6 +125,11 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
     private val lock = Object()
     private var stream = Playout()
     private var track: AudioTrack? = null
+    private val speed = PlaybackSpeed { rate ->
+        val player = checkNotNull(track)
+        check(player.state == AudioTrack.STATE_INITIALIZED)
+        player.setPlaybackParams(PlaybackParams().setSpeed(rate).setPitch(1.0f))
+    }
     private var held = false
     private var closed = false
     private var pending: ByteArray? = null
@@ -142,8 +147,9 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
                 val player = AudioTrack.Builder().setAudioAttributes(attrs)
                     .setAudioFormat(AudioFormat.Builder().setSampleRate(24000).setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                    // Streaming at 2x requires more than twice the minimum. Add one PCM16 frame.
                     .setBufferSizeInBytes(maxOf(400*48,AudioTrack.getMinBufferSize(24000,
-                        AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)*2))
+                        AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)*2 + 2))
                     .setTransferMode(AudioTrack.MODE_STREAM).build()
                 synchronized(lock) {
                     track = player
@@ -175,16 +181,19 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
         val volume = c.volume
         val duck = volume > 0 && c.prefs.getBoolean("duck",true)
         if (!duck && held) releaseFocus()
+        val played = if (playing) player.playbackHeadPosition.toLong() and 0xffffffffL else 0L
+        val inTrack = (written - played).coerceAtLeast(0)
+        val unwritten = pending?.let { (it.size-offset)/2 } ?: 0
+        val backlogMs = (inTrack + unwritten + stream.queuedFrames) / 24
+        speed.update(now,backlogMs,c.speechSpeed,c.autoSpeed)
         if (pending == null) {
-            val buffered = if (playing && Build.VERSION.SDK_INT >= 31)
-                (written - (player.playbackHeadPosition.toLong() and 0xffffffffL))/24 else null
-            pending = stream.next(now,volume,buffered)
+            val buffered = if (playing && Build.VERSION.SDK_INT >= 31) speed.bufferedMs(inTrack) else null
+            pending = stream.next(now,volume,buffered,speed.applied)
             offset = 0
         }
         val part = pending
         if (part == null) {
             if (!stream.idle()) return 10
-            val played = if (playing) player.playbackHeadPosition.toLong() and 0xffffffffL else 0L
             val state = progress.state(waiting(),played,written)
             if (state == PlaybackProgress.State.BUFFERED) {
                 if (Build.VERSION.SDK_INT < 31) {
@@ -258,6 +267,9 @@ class Speaker(private val c: Context, private val waiting: () -> Boolean, privat
         releaseFocus()
         lock.notifyAll()
     }
-    fun reset() = synchronized(lock) { clear() }
+    fun reset() = synchronized(lock) {
+        clear()
+        if (!closed && track != null) speed.reset(c.speechSpeed,c.autoSpeed)
+    }
     fun close() = synchronized(lock) { closed = true; clear() }
 }

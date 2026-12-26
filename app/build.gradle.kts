@@ -6,8 +6,8 @@ android {
         applicationId = "com.umedjon.livetranslator"
         minSdk = 29
         targetSdk = 37
-        versionCode = 5
-        versionName = "1.1.1"
+        versionCode = 6
+        versionName = "1.2.0"
     }
     signingConfigs {
         create("production") {
