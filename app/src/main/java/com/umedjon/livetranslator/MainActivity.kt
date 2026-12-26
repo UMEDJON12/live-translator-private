@@ -1,0 +1,467 @@
+package com.umedjon.livetranslator
+
+import android.Manifest
+import android.app.*
+import android.content.*
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.*
+import android.provider.Settings
+import android.text.*
+import android.view.*
+import android.widget.*
+import java.util.Locale
+import kotlin.concurrent.thread
+
+class MainActivity : Activity() {
+    private lateinit var body: LinearLayout
+    private lateinit var status: TextView
+    private lateinit var primary: Button
+    private lateinit var stop: Button
+    private lateinit var targetButton: Button
+    private lateinit var voiceButton: Button
+    private lateinit var modelButton: Button
+    private var page = "home"
+    private var updateRender: (() -> Unit)? = null
+    private var pendingOverlay = ""
+    private var checking = false
+    private val green = 0xff006559.toInt()
+    private val ink = 0xff112f31.toInt()
+    private val back by lazy {
+        if (Build.VERSION.SDK_INT >= 33) android.window.OnBackInvokedCallback { navigateBack() } else null
+    }
+
+    override fun attachBaseContext(base: Context) {
+        val tag = base.value("ui")
+        super.attachBaseContext(if (tag.isEmpty()) base else base.createConfigurationContext(
+            Configuration(base.resources.configuration).apply { setLocale(Locale.forLanguageTag(tag)) }))
+    }
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        if (!prefs.contains("target")) save("target",target)
+        pendingOverlay = state?.getString("overlay").orEmpty()
+        navigate(state?.getString("page") ?: "home")
+        if (state == null) handle(intent)
+        Updates.schedule(this)
+    }
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("page",page)
+        outState.putString("overlay",pendingOverlay)
+        super.onSaveInstanceState(outState)
+    }
+    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); handle(intent) }
+    private fun handle(i: Intent) {
+        when (i.action) {
+            START -> { navigate("home"); if (!Control.running) start() }
+            UPDATES -> navigate("updates")
+            "home" -> navigate("home")
+        }
+    }
+    override fun onResume() {
+        super.onResume()
+        Updates.foreground = true
+        Control.render = { if (page == "home") render() }
+        Updates.render = { updateRender?.invoke() }
+        if (page == "home") render()
+        updateRender?.invoke()
+        Control.idle(this)
+        Control.live?.refresh()
+    }
+    override fun onPause() { Updates.foreground = false; Control.render = null; Updates.render = null; super.onPause() }
+    override fun onBackPressed() = navigateBack()
+    private fun navigateBack() {
+        when (page) {
+            "updates" -> navigate("settings")
+            "settings" -> navigate("home")
+            else -> finish()
+        }
+    }
+    private fun navigate(where: String) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (page != "home") onBackInvokedDispatcher.unregisterOnBackInvokedCallback(back!!)
+            if (where != "home") onBackInvokedDispatcher.registerOnBackInvokedCallback(0,back!!)
+        }
+        page = where
+        updateRender = null
+        body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20),dp(16),dp(20),dp(28))
+        }
+        val scroll = ScrollView(this).apply {
+            addView(body)
+            if (Build.VERSION.SDK_INT >= 30) setOnApplyWindowInsetsListener { view, insets ->
+                val i = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+                view.setPadding(i.left,i.top,i.right,i.bottom)
+                insets
+            }
+        }
+        setContentView(scroll)
+        if (where != "home") button(tr("Назад","Back")) { navigateBack() }
+        val label = when(where) {
+            "home" -> titleLive
+            "settings" -> tr("Настройки","Settings")
+            else -> tr("Обновления приложения","App updates")
+        }
+        title = label
+        body.accessibilityPaneTitle = label
+        line(label,28,true)
+        when(where) {
+            "home" -> home()
+            "settings" -> settings()
+            "updates" -> updateScreen()
+        }
+    }
+
+    private fun add(v: View) {
+        body.addView(v, LinearLayout.LayoutParams(-1,-2).apply { topMargin = dp(8) })
+    }
+    private fun line(textLabel: String, size: Int = 16, heading: Boolean = false) = TextView(this).apply {
+        text = textLabel
+        textSize = size.toFloat()
+        setTextColor(if (heading) green else ink)
+        if (heading) { isAccessibilityHeading = true; setTypeface(typeface,1) }
+        setPadding(dp(3),dp(if (heading) 12 else 4),dp(3),dp(5))
+        add(this)
+    }
+    private fun button(label: String, filled: Boolean = false, clicked: ()->Unit) = Button(this).apply {
+        text = label
+        isAllCaps = false
+        textSize = 17f
+        minHeight = dp(54)
+        setTextColor(if (filled) Color.WHITE else ink)
+        gravity = Gravity.CENTER_VERTICAL or if (filled) Gravity.CENTER_HORIZONTAL else Gravity.START
+        setPadding(dp(16),dp(12),dp(16),dp(12))
+        background = android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x3386cec4),
+            GradientDrawable().apply { cornerRadius = dp(15).toFloat(); setColor(if (filled) green else Color.WHITE) },null)
+        setOnClickListener { clicked() }
+        add(this)
+    }
+    private fun toggle(label: String, name: String, default: Boolean = false, changed: ()->Unit = {}) {
+        add(Switch(this).apply {
+            text = label
+            textSize = 17f
+            minHeight = dp(54)
+            setTextColor(ink)
+            switchPadding = dp(12)
+            isChecked = prefs.getBoolean(name,default)
+            setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean(name,on).apply(); changed() }
+        })
+    }
+    private fun TextView.update(s: String) { if (text.toString() != s) text = s }
+    private fun message(s: String) { Toast.makeText(this,s,Toast.LENGTH_LONG).show() }
+    private fun home() {
+        status = line("",19).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        primary = button(startLabel,true) { Control.live?.toggle() ?: start() }
+        stop = button(stopLabel) { Control.live?.stop() }
+        line(tr("Параметры перевода","Translation"),20,true)
+        choices()
+        button(tr("Настройки","Settings")) { navigate("settings") }
+        line(tr("В Gemini отправляется только медиазвук. Микрофон и изображение экрана не используются.",
+            "Only media audio goes to Gemini. The microphone and screen image are never used."))
+        render()
+    }
+    private fun render() {
+        status.update(if (!Control.running && Control.state == State.STOPPED && value("secret").isEmpty())
+            tr("Добавьте API-ключ в настройках","Add an API key in Settings") else describe(Control.state))
+        primary.update(when { !Control.running -> startLabel; Control.state == State.PAUSED -> resumeLabel; else -> pauseLabel })
+        stop.visibility = if (Control.running) View.VISIBLE else View.GONE
+        updateChoices()
+    }
+
+    private fun start() {
+        if (Vault.read(this).isBlank()) { message(describe(State.KEY)); navigate("settings"); return }
+        val permissions = mutableListOf<String>()
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+            permissions.add(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= 33 && !notifications.areNotificationsEnabled() && !prefs.getBoolean("asked",false)) {
+            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+            prefs.edit().putBoolean("asked",true).apply()
+        }
+        if (permissions.isNotEmpty()) {
+            AlertDialog.Builder(this).setTitle(tr("Доступ к медиазвуку","Media audio access"))
+                .setMessage(tr("Android называет разрешение «Микрофон». Оно нужно для системного звука. Приложение не слушает микрофон. Для управления из панели разрешите уведомления.",
+                    "Android calls the permission Microphone. It is required for playback capture. The app never listens to the microphone. Allow notifications for panel controls."))
+                .setPositiveButton(android.R.string.ok) { _,_ -> requestPermissions(permissions.toTypedArray(),1) }
+                .setNegativeButton(android.R.string.cancel,null).show()
+            return
+        }
+        runCatching { startActivityForResult(getSystemService(MediaProjectionManager::class.java)!!.createScreenCaptureIntent(),2) }
+            .onFailure { Control.update(this,State.DENIED) }
+    }
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(code,permissions,results)
+        if (code == 1) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) start()
+            else Control.update(this,State.DENIED)
+        }
+    }
+    override fun onActivityResult(code: Int, result: Int, data: Intent?) {
+        super.onActivityResult(code,result,data)
+        when (code) {
+            2 -> if (result == RESULT_OK && data != null && !Control.running) {
+                runCatching { startForegroundService(Intent(this,LiveService::class.java).setAction(START).putExtra("consent",data)) }
+                    .onFailure { Control.update(this,State.DENIED) }
+            } else if (!Control.running) Control.update(this,State.DENIED)
+            3 -> {
+                if (Settings.canDrawOverlays(this) && pendingOverlay.isNotEmpty()) selectControls(pendingOverlay)
+                else message(tr("Нет разрешения поверх окон","Overlay permission not granted"))
+                pendingOverlay = ""
+            }
+            4 -> if (packageManager.canRequestPackageInstalls()) Updates.download(this)
+        }
+    }
+
+    private fun choices() {
+        targetButton = button("") {
+            val list = languages.sortedBy { languageName(it) }
+            search(tr("Язык перевода","Target language"),list.map { languageName(it)+" · "+it },list.indexOf(target)) {
+                save("target",list[it]); changed()
+            }
+        }
+        voiceButton = button("") { chooseVoice() }
+        modelButton = button("") {
+            val m = models
+            search(tr("Модель","Model"),m.items,m.items.indexOf(m.selected)) {
+                store(m.copy(selected=m.items[it])); changed()
+            }
+        }
+        updateChoices()
+    }
+    private fun changed() { updateChoices(); Control.live?.reconfigure() }
+    private fun updateChoices() {
+        targetButton.update(tr("Язык перевода","Target language")+" · "+languageName(target))
+        voiceButton.update(tr("Голос","Voice")+" · "+voiceId.ifEmpty { autoVoice })
+        modelButton.update(tr("Модель","Model")+" · "+modelId)
+    }
+    private fun search(titleText: String, options: List<String>, selected: Int, choose: (Int)->Unit) {
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val input = EditText(this).apply {
+            hint = tr("Поиск","Search")
+            setSingleLine()
+        }
+        root.addView(input)
+        val list = ListView(this).apply { choiceMode = ListView.CHOICE_MODE_SINGLE }
+        root.addView(list, LinearLayout.LayoutParams(-1,0,1f))
+        val dialog = AlertDialog.Builder(this).setTitle(titleText).setView(root)
+            .setNegativeButton(android.R.string.cancel,null).create()
+        fun filter(q: String) {
+            val ids = options.indices.filter { options[it].contains(q.trim(),true) }
+            list.adapter = ArrayAdapter(this,android.R.layout.simple_list_item_single_choice,ids.map { options[it] })
+            val pos = ids.indexOf(selected)
+            if (pos>=0) list.setItemChecked(pos,true)
+            list.setOnItemClickListener { _,_,i,_ -> dialog.dismiss(); choose(ids[i]) }
+        }
+        input.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun afterTextChanged(s: Editable?) { filter(s.toString()) }
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+        })
+        filter("")
+        dialog.show()
+        dialog.window?.setLayout(-1,(resources.displayMetrics.heightPixels*0.82).toInt())
+    }
+    private fun chooseVoice() {
+        val cache = value("voices")
+        if (cache.isEmpty()) { loadVoices(true); return }
+        val all = listOf("")+cache.split("\n")
+        search(tr("Голос перевода","Translation voice"),all.map { it.ifEmpty { autoVoice } },all.indexOf(voiceId)) {
+            save("voice",all[it]); changed()
+        }
+    }
+    private fun loadVoices(open: Boolean) {
+        if (checking) return
+        val key = Vault.read(this)
+        if (key.isEmpty()) { message(describe(State.KEY)); return }
+        checking = true
+        message(tr("Загрузка голосов…","Loading voices…"))
+        thread {
+            val result = runCatching { GoogleLive.voices(key) }
+            runOnUiThread {
+                checking = false
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                result.onSuccess {
+                    save("voices",it.joinToString("\n"))
+                    if (open) chooseVoice() else message(tr("Голосов загружено","Voices loaded")+" · "+it.size)
+                }.onFailure {
+                    val code = (it as? GoogleLive.HttpError)?.code
+                    message(when (code) {
+                        400,401,403 -> describe(State.KEY)
+                        429 -> describe(State.QUOTA)
+                        else -> tr("Не удалось загрузить голоса. Проверьте сеть","Cannot load voices. Check your network")
+                    })
+                }
+            }
+        }
+    }
+
+    private fun settings() {
+        line("Google AI Studio",20,true)
+        val keyState = line(if (value("secret").isEmpty()) describe(State.KEY) else tr("Ключ сохранён","Key saved")).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        button(tr("Ввести или заменить API-ключ","Enter or replace API key")) {
+            val field = EditText(this).apply {
+                hint = "API key"
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                isSaveEnabled = false
+                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            }
+            val d = AlertDialog.Builder(this).setTitle("Google AI Studio").setView(field)
+                .setPositiveButton(tr("Сохранить","Save")) { _,_ ->
+                    val key = field.text.toString().trim()
+                    field.text.clear()
+                    runCatching { require(key.isNotBlank()); Vault.write(this,key) }.onSuccess {
+                        keyState.text = tr("Ключ сохранён","Key saved")
+                        Control.live?.reconfigure()
+                        if (!Control.running) Control.update(this,State.STOPPED)
+                    }.onFailure { keyState.text = describe(State.KEY) }
+                }.setNeutralButton(tr("Удалить ключ","Delete key")) { _,_ ->
+                    Control.live?.stop()
+                    Vault.write(this,"")
+                    keyState.text = describe(State.KEY)
+                }.setNegativeButton(android.R.string.cancel,null).create()
+            d.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            d.show()
+        }
+        button(tr("Проверить API-ключ","Check API key")) {
+            val key = Vault.read(this)
+            if (key.isBlank()) keyState.text = describe(State.KEY)
+            else {
+                keyState.text = tr("Проверка…","Checking…")
+                checkLive(key) { result -> if (!isDestroyed && key == Vault.read(this)) keyState.text = result }
+            }
+        }
+        line(tr("Перевод","Translation"),20,true)
+        choices()
+        button(tr("Добавить модель","Add model")) { editModel(null) }
+        button(tr("Изменить выбранную модель","Edit selected model")) { editModel(modelId) }
+        button(tr("Удалить выбранную модель","Delete selected model")) {
+            val m = models
+            if (m.items.size == 1) message(tr("Оставьте хотя бы одну модель","Keep at least one model"))
+            else AlertDialog.Builder(this).setTitle(m.selected)
+                .setPositiveButton(tr("Удалить","Delete")) { _,_ -> store(m.change(m.selected,null)); changed() }
+                .setNegativeButton(android.R.string.cancel,null).show()
+        }
+        button(tr("Обновить список голосов","Refresh voice list")) { loadVoices(false) }
+        toggle(tr("Озвучивать речь на выбранном языке","Echo speech already in target language"),"echo") { changed() }
+        toggle(tr("Приглушать видео во время перевода","Lower video volume during translation"),"duck")
+        line(tr("Если видео встаёт на паузу, выключите приглушение.","If playback pauses, disable volume lowering."))
+        val label = tr("Громкость перевода","Translation volume")
+        val volumeText = line("$label · $volume%").apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+        add(SeekBar(this).apply {
+            minimumHeight = dp(52)
+            contentDescription = label
+            max = 200
+            progress = this@MainActivity.volume
+            if (Build.VERSION.SDK_INT>=30) stateDescription = "$progress%"
+            else contentDescription = "$label · $progress%"
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar, p: Int, user: Boolean) {
+                    prefs.edit().putInt("volume",p).apply()
+                    volumeText.text = "$label · $p%"
+                    if (Build.VERSION.SDK_INT>=30) bar.stateDescription = "$p%" else bar.contentDescription = volumeText.text
+                }
+                override fun onStartTrackingTouch(bar: SeekBar) {}
+                override fun onStopTrackingTouch(bar: SeekBar) {}
+            })
+        })
+        line(tr("Управление","Controls"),20,true)
+        val names = listOf(tr("Панель уведомлений","Notification panel"),tr("Плавающая кнопка","Floating control"),tr("Оба варианта","Both"))
+        val modes = listOf("panel","float","both")
+        button(names[modes.indexOf(controls)]) {
+            AlertDialog.Builder(this).setTitle(tr("Способ управления","Control mode")).setItems(names.toTypedArray()) { _,i ->
+                if (i != 0 && !Settings.canDrawOverlays(this)) {
+                    pendingOverlay = modes[i]
+                    startActivityForResult(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:$packageName")),3)
+                } else selectControls(modes[i])
+            }.show()
+        }
+        toggle(tr("Оставлять уведомление после остановки","Keep notification when stopped"),"persistent",true) { Control.idle(this) }
+        line(tr("При захвате Android требует уведомление. Долгое нажатие переносит плавающую кнопку на другой край.",
+            "Android requires a notification during capture. Long press a floating control to switch sides."))
+        button(tr("Разрешения уведомлений","Notification permissions")) {
+            startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE,packageName))
+        }
+        val langs = listOf("","ru","en")
+        val titles = listOf(tr("Системный","System"),"Русский","English")
+        button(tr("Язык интерфейса","Interface language")+" · "+titles[langs.indexOf(value("ui"))]) {
+            AlertDialog.Builder(this).setItems(titles.toTypedArray()) { _,i ->
+                save("ui",langs[i])
+                Control.live?.refresh()
+                recreate()
+            }.show()
+        }
+        button(tr("Обновления приложения","App updates")) { navigate("updates") }
+    }
+    private fun selectControls(mode: String) {
+        save("controls",mode)
+        Control.live?.refresh() ?: Control.idle(this)
+        navigate("settings")
+    }
+    private fun editModel(old: String?) {
+        val field = EditText(this).apply { hint = tr("ID модели","Model ID"); setSingleLine(); setText(old.orEmpty()) }
+        AlertDialog.Builder(this).setView(field)
+            .setPositiveButton(tr("Сохранить","Save")) { _,_ ->
+                runCatching { models.change(old,field.text.toString()) }
+                    .onSuccess { store(it); changed() }
+                    .onFailure { message(tr("Неверный или повторяющийся ID","Invalid or duplicate ID")) }
+            }.setNegativeButton(android.R.string.cancel,null).show()
+    }
+    private fun checkLive(key: String, result: (String)->Unit) {
+        val handler = Handler(Looper.getMainLooper())
+        val setup = GoogleLive.setup(modelId,target,prefs.getBoolean("echo",false),voiceId)
+        val done = java.util.concurrent.atomic.AtomicBoolean()
+        fun finish(ws: okhttp3.WebSocket, text: String) {
+            if (done.compareAndSet(false,true)) {
+                handler.removeCallbacksAndMessages(null)
+                ws.cancel()
+                handler.post { result(text) }
+            }
+        }
+        val error = tr("Сбой подключения к Gemini","Gemini connection failed")
+        fun failure(code: Int, detail: String): String = when (val kind = failureKind(code,detail)) {
+            State.RETRY,State.WAITING -> error
+            State.QUOTA -> tr("Лимит запросов исчерпан","Rate limit reached")
+            else -> describe(kind)
+        }
+        val ws = GoogleLive.http.newWebSocket(GoogleLive.request(key),object : okhttp3.WebSocketListener() {
+            override fun onOpen(webSocket: okhttp3.WebSocket, response: okhttp3.Response) { webSocket.send(setup) }
+            override fun onMessage(webSocket: okhttp3.WebSocket, bytes: okio.ByteString) = onMessage(webSocket,bytes.utf8())
+            override fun onMessage(webSocket: okhttp3.WebSocket, text: String) {
+                val response = runCatching { org.json.JSONObject(text) }.getOrNull() ?: return
+                if (response.has("setupComplete")) finish(webSocket,tr("Ключ и модель приняты Gemini","Gemini accepted the key and model"))
+                response.optJSONObject("error")?.let { finish(webSocket,failure(it.optInt("code"),it.toString())) }
+            }
+            override fun onClosing(webSocket: okhttp3.WebSocket, code: Int, reason: String) = finish(webSocket,failure(code,reason))
+            override fun onFailure(webSocket: okhttp3.WebSocket, t: Throwable, response: okhttp3.Response?) =
+                finish(webSocket,if (response?.code == 400) describe(State.KEY) else failure(response?.code ?: 0,""))
+        })
+        handler.postDelayed({ finish(ws,error) },18000)
+    }
+
+    private fun updateScreen() {
+        line(tr("Установлено","Installed")+" · "+BuildConfig.VERSION_NAME)
+        val state = line("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        val changes = line("")
+        val check = button(tr("Проверить обновления","Check for updates")) { Updates.check(this) }
+        val download = button(tr("Скачать и установить","Download and install"),true) {
+            if (packageManager.canRequestPackageInstalls()) Updates.download(this)
+            else startActivityForResult(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:$packageName")),4)
+        }
+        val cancel = button(tr("Отменить загрузку","Cancel download")) { Updates.active?.cancel() }
+        toggle(tr("Проверять автоматически раз в сутки","Check automatically once a day"),"auto",true)
+        updateRender = {
+            state.update(Updates.status)
+            val info = Updates.available
+            changes.update(info?.let { it.name+"\n"+it.notes }.orEmpty())
+            check.isEnabled = !Updates.busy && Updates.active == null
+            download.visibility = if (info != null && Updates.active == null) View.VISIBLE else View.GONE
+            cancel.visibility = if (Updates.active != null) View.VISIBLE else View.GONE
+        }
+        updateRender?.invoke()
+    }
+}

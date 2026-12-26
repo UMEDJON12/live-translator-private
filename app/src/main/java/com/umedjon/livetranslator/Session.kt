@@ -1,0 +1,160 @@
+package com.umedjon.livetranslator
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import okhttp3.*
+import okio.ByteString
+import org.json.JSONObject
+
+enum class State { STOPPED, PAUSED, WAITING, CONNECTING, LIVE, RETRY, QUOTA, BLOCKED, KEY, OPTIONS, AUDIO, DENIED }
+fun Context.describe(s: State): String = when (s) {
+    State.STOPPED -> tr("Остановлено","Stopped")
+    State.PAUSED -> tr("На паузе. Звук не отправляется","Paused. No audio is sent")
+    State.WAITING -> tr("Перевод включён. Жду звук видео","Ready. Waiting for media audio")
+    State.CONNECTING -> tr("Подключение к Gemini","Connecting to Gemini")
+    State.LIVE -> tr("Перевод активен","Translation active")
+    State.RETRY -> tr("Связь прервалась. Переподключение","Connection lost. Reconnecting")
+    State.QUOTA -> tr("Лимит Gemini. Автоповтор после паузы","Gemini quota reached. Retrying after a delay")
+    State.BLOCKED -> tr("Нет звука. Возможно, источник запретил захват или видео без звука","No sound. The source may block capture or the video may be silent")
+    State.KEY -> tr("Проверьте API-ключ и доступ в Google AI Studio","Check your API key and access in Google AI Studio")
+    State.OPTIONS -> tr("Gemini отклонил запрос. Проверьте модель, язык и голос","Gemini rejected the request. Check model, language and voice")
+    State.AUDIO -> tr("Ошибка аудио. Повторите запуск","Audio error. Start again")
+    State.DENIED -> tr("Для захвата медиазвука нужны разрешения Android","Android permissions are required to capture media")
+}
+
+fun failureKind(code: Int, reason: String): State {
+    val detail = reason.lowercase()
+    return when {
+        code == 429 || code == 1013 || listOf("quota","resource_exhausted","rate limit","429").any { it in detail } -> State.QUOTA
+        code == 409 || (code == 1008 && ("inactiv" in detail || "idle" in detail)) -> State.WAITING
+        code == 401 || code == 403 || "api key" in detail || "api_key" in detail || "permission_denied" in detail -> State.KEY
+        code in listOf(400,404,1003,1007,1008) || "invalid_argument" in detail -> State.OPTIONS
+        else -> State.RETRY
+    }
+}
+
+// The capture thread and OkHttp callbacks serialize state changes on this object.
+// A retired socket can drain its last utterance but can never send new media.
+class Session(private val c: Context, private val secret: String, private val status: (State)->Unit,
+              private val fatal: (State)->Unit) {
+    private val main = Handler(Looper.getMainLooper())
+    private val setup = GoogleLive.setup(c.modelId,c.target,c.prefs.getBoolean("echo",false),c.voiceId)
+    private var current: WebSocket? = null
+    private var draining: WebSocket? = null
+    private val pending = ArrayDeque<String>()
+    private val deferred = ArrayDeque<ByteArray>()
+    private var ready = false
+    private var closed = false
+    private var failures = 0
+    private var retryAt = 0L
+    private var previous = State.WAITING
+    private val speaker = Speaker(c) { fatal(State.AUDIO) }
+    private fun show(s: State) {
+        if (previous != s && !closed) { previous = s; status(s) }
+    }
+
+    @Synchronized fun blocked(value: Boolean) {
+        if (value && previous in listOf(State.LIVE,State.WAITING)) show(State.BLOCKED)
+        if (!value && previous == State.BLOCKED) show(if (ready) State.LIVE else State.WAITING)
+    }
+
+    @Synchronized fun push(frame: ByteArray?) {
+        if (closed || SystemClock.elapsedRealtime() < retryAt) return
+        if (current == null && frame == null) return
+        val text = frame?.let(GoogleLive::frame) ?: GoogleLive.end
+        if (ready) {
+            val ws = current ?: return
+            if (ws.queueSize() > 256000 || !ws.send(text)) failed(ws,State.RETRY)
+            return
+        }
+        if (pending.size >= 45) pending.removeFirst()
+        pending.addLast(text)
+        if (current == null) connect()
+    }
+
+    private fun connect() {
+        show(State.CONNECTING)
+        val ws = GoogleLive.http.newWebSocket(GoogleLive.request(secret),listener)
+        current = ws
+        main.postDelayed({ synchronized(this) { if (!ready && current === ws) failed(ws, State.RETRY) } },15000)
+    }
+
+    private fun finishDrain() {
+        draining?.close(1000,null)
+        draining = null
+        while (deferred.isNotEmpty()) speaker.play(deferred.removeFirst())
+    }
+
+    @Synchronized private fun failed(ws: WebSocket, kind: State) {
+        if (closed) return
+        if (ws === draining) { finishDrain(); return }
+        if (ws !== current) return
+        current = null
+        ready = false
+        ws.cancel()
+        pending.clear()
+        when (kind) {
+            State.OPTIONS,State.KEY -> { fatal(kind); return }
+            State.WAITING -> retryAt = 0L
+            else -> retryAt = SystemClock.elapsedRealtime() + cooldown(failures++,kind == State.QUOTA)
+        }
+        show(kind)
+    }
+
+    @Synchronized private fun receive(ws: WebSocket, text: String) {
+        if (closed || (ws !== current && ws !== draining)) return
+        try {
+            val data = JSONObject(text)
+            data.optJSONObject("error")?.let { failed(ws,failureKind(it.optInt("code"),it.toString())); return }
+            if (ws === current && data.has("setupComplete")) {
+                ready = true
+                show(State.LIVE)
+                while (pending.isNotEmpty()) if (!ws.send(pending.removeFirst())) { failed(ws,State.RETRY); return }
+                main.postDelayed({ synchronized(this) { if (current === ws) failures = 0 } },30000)
+            }
+            GoogleLive.audio(data) {
+                if (ws === current && draining != null) {
+                    if (deferred.size >= 50) finishDrain()
+                    if (draining != null) deferred.addLast(it) else speaker.play(it)
+                } else speaker.play(it)
+            }
+            if (ws === draining && data.optJSONObject("serverContent")?.optBoolean("turnComplete") == true) finishDrain()
+            if (ws === current && data.has("goAway")) {
+                finishDrain()
+                ws.send(GoogleLive.end)
+                draining = ws
+                ready = false
+                connect()
+                main.postDelayed({ synchronized(this) { if (ws === draining) finishDrain() } },3500)
+            }
+        } catch (_: Exception) { failed(ws,State.OPTIONS) }
+    }
+
+    private val listener = object : WebSocketListener() {
+        override fun onOpen(webSocket: WebSocket, response: Response) {
+            synchronized(this@Session) { if (webSocket === current && !closed) webSocket.send(setup) else webSocket.cancel() }
+        }
+        override fun onMessage(webSocket: WebSocket, text: String) = receive(webSocket,text)
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) = receive(webSocket,bytes.utf8())
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            webSocket.close(code,null)
+            failed(webSocket,failureKind(code,reason))
+        }
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            failed(webSocket,failureKind(response?.code ?: 0,""))
+        }
+    }
+    @Synchronized fun close() {
+        closed = true
+        current?.cancel()
+        draining?.cancel()
+        current = null
+        draining = null
+        pending.clear()
+        deferred.clear()
+        speaker.close()
+        main.removeCallbacksAndMessages(null)
+    }
+}

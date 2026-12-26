@@ -1,0 +1,5 @@
+-keep class com.umedjon.livetranslator.* extends android.app.Service { public <init>(); }
+-keep class com.umedjon.livetranslator.* extends android.app.Activity { public <init>(); }
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**
